@@ -27,6 +27,17 @@ if (args[0] === 'run' && args.includes('--entrypoint') && args[args.indexOf('--e
   fs.mkdirSync(bin, { recursive: true });
   fs.writeFileSync(path.join(bin, binary), '#!/bin/sh\\n', { mode: 0o755 });
 }
+if (args[0] === 'run' && args.includes('--entrypoint') && args[args.indexOf('--entrypoint') + 1] === '/bin/bash') {
+  const mount = args.find((arg) => arg.startsWith('type=bind,source=') && arg.endsWith(',target=/opt/devcon/agents'));
+  const bin = path.join(mount.slice('type=bind,source='.length, -',target=/opt/devcon/agents'.length), 'npm', 'bin');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.writeFileSync(path.join(bin, 'agy'), '#!/bin/sh\\n', { mode: 0o755 });
+}
+// Single-file rule sources are removed after the run, so record their content.
+const rule = args.find((arg) => arg.endsWith('/.gemini/config/rules/devcon.md,readonly'));
+if (rule) {
+  fs.copyFileSync(rule.slice('type=bind,source='.length, rule.indexOf(',target=')), process.env.FAKE_DOCKER_LOG + '.rule');
+}
 `;
 fs.writeFileSync(path.join(fakeBin, 'docker'), fakeDocker, { mode: 0o755 });
 
@@ -105,6 +116,32 @@ try {
   assert.ok(runs[7].includes('devcon'));
   assert.ok(runs[7].includes(`type=bind,source=${path.join(home, '.local/share/devcon/agents')},target=/opt/devcon/agents`));
   assert.ok(runs[7].includes('PATH=/opt/devcon/agents/npm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'));
+
+  // Antigravity is installed by script rather than npm and keeps a file-based login.
+  devcon(['--no-env', 'agy', '--', '--version']);
+  runs = loggedRuns();
+  assert.equal(runs.length, 10, 'first launch should install and launch Antigravity');
+  assert.match(runs[8].at(-1), /antigravity\.google\/cli\/install\.sh/);
+  const agy = runs[9];
+  assert.ok(agy.includes('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1'));
+  assert.ok(agy.includes('--dangerously-skip-permissions'));
+  for (const relative of ['.gemini/antigravity-cli', '.gemini/config', '.config/antigravity', '.cache/antigravity']) {
+    const target = path.join(home, relative);
+    assert.ok(agy.includes(`type=bind,source=${target},target=${target}`));
+  }
+  assert.ok(!agy.some((arg) => arg.endsWith(`,target=${path.join(home, '.gemini')}`)), 'Gemini CLI credentials should stay unmounted');
+  const skills = path.join(home, '.gemini/config/skills');
+  assert.ok(agy.includes(`type=bind,source=${path.join(home, '.agents/skills')},target=${skills}`));
+  assert.ok(fs.statSync(skills).isDirectory());
+  assert.ok(fs.statSync(path.join(home, '.gemini/config/rules/devcon.md')).isFile());
+  assert.match(fs.readFileSync(`${log}.rule`, 'utf8'), /^---\ntrigger: always_on\n---\n\nDevcon centralizes/);
+
+  devcon(['--no-env', 'agy', '--', '--version']);
+  assert.equal(loggedRuns().length, 11, 'a second Antigravity install should be skipped');
+  devcon(['update', 'agy']);
+  runs = loggedRuns();
+  assert.equal(runs.length, 12);
+  assert.match(runs[11].at(-1), /antigravity\.google\/cli\/install\.sh/);
   console.log('persistent agents: targeted update, first-use install, shared mount, and launch reuse passed');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

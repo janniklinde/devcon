@@ -53,16 +53,16 @@ function parseDevconCommand() {
 }
 
 function parseToolList() {
-  const raw = process.env.WEBHUB_TOOLS_JSON || '["codex","claude","opencode","run"]';
+  const raw = process.env.WEBHUB_TOOLS_JSON || '["codex","claude","opencode","agy","run"]';
   try {
     const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return ["codex", "claude", "opencode", "run"];
+    if (!Array.isArray(parsed)) return ["codex", "claude", "opencode", "agy", "run"];
     const tools = parsed
       .filter((entry) => typeof entry === "string" && entry.trim().length > 0)
       .map((entry) => entry.trim());
-    return tools.length > 0 ? Array.from(new Set(tools)) : ["codex", "claude", "opencode", "run"];
+    return tools.length > 0 ? Array.from(new Set(tools)) : ["codex", "claude", "opencode", "agy", "run"];
   } catch {
-    return ["codex", "claude", "opencode", "run"];
+    return ["codex", "claude", "opencode", "agy", "run"];
   }
 }
 

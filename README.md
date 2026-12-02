@@ -1,6 +1,6 @@
 # devcon
 
-`devcon` is a Linux-only CLI that launches AI coding agents like Codex CLI, Claude Code, OpenCode, or Pi in fresh Docker containers that already have your working directory wired up. Install globally (`npm install -g devcon`) and run `devcon codex` (or `devcon claude`, `devcon opencode`, or `devcon pi`) from any project to get a locked-down shell. If no image is configured, Devcon defaults to a local `devcon:latest` base image; the first time you run a bundled tool, the CLI offers to build the image and installs that agent into persistent storage.
+`devcon` is a Linux-only CLI that launches AI coding agents like Codex CLI, Claude Code, OpenCode, Pi, or Antigravity CLI in fresh Docker containers that already have your working directory wired up. Install globally (`npm install -g devcon`) and run `devcon codex` (or `devcon claude`, `devcon opencode`, `devcon pi`, or `devcon agy`) from any project to get a locked-down shell. If no image is configured, Devcon defaults to a local `devcon:latest` base image; the first time you run a bundled tool, the CLI offers to build the image and installs that agent into persistent storage.
 
 ## What it does
 
@@ -14,9 +14,8 @@
 - Automatically attach a persistent, non-root development environment to each workspace so agents can retain Python environments, JDKs, user binaries, and build caches without retaining the container root filesystem.
 - Hide `.env*`, `.git-credentials`, and private local Git metadata. A standard repository's `.git` is exposed read-only by default for history/status/diff inspection, with local config, hooks, reflogs, submodule metadata, and linked-worktree metadata masked.
 - Detect when the default `devcon:latest` docker image is missing and (after a `y` confirmation) build it automatically from `docker/devcon/Dockerfile`.
-- Provide a simple tool registry (`codex`, `claude`, `opencode`, `pi` by default) allowing you to define which Docker image and command should run for each agent.
+- Provide a simple tool registry (`codex`, `claude`, `opencode`, `pi`, `agy` by default) allowing you to define which Docker image and command should run for each agent.
 - Built-in `codex` launches with `--sandbox danger-full-access --ask-for-approval never` by default because Devcon already provides the outer container boundary.
-- Optional `--conscious` mode that boots a persistent local archive and wires memory tools into Codex, Claude, or OpenCode via MCP.
 
 ## Installation
 
@@ -67,7 +66,6 @@ devcon --no-env codex         # run without persistent environment state
 devcon --mount ../shared codex # add one extra host directory for this run only
 devcon --mount ../other/devcon:reference codex # mount a same-named directory as /workspace/reference
 devcon run -- git log --oneline # inspect history using the default read-only Git access
-devcon --conscious codex       # enable persistent archive memory for this run
 devcon --cgroup pi              # delegate cgroup v2 controllers for resource-limit experiments
 ```
 
@@ -78,9 +76,6 @@ Examples:
 ```bash
 # Show the docker command without running it
 devcon codex --dry-run
-
-# Enable conscious mode (archive memory + MCP tools)
-devcon --conscious codex
 
 # Launch Claude Code but keep your home directory out of the container
 devcon claude --no-home
@@ -189,8 +184,6 @@ Useful flags (place before `--` that separates devcon flags from tool args):
 - `--web-port PORT` – Override web server port (default: `7682`).
 - `--web-password PASS` – Set web terminal login password (auto-generated if omitted).
 - `--web-session NAME` – Set tmux session name for web mode.
-- `--conscious` / `-conscious` – Enable conscious mode (persistent archive + MCP memory tools).
-- `--conscious-path PATH` – Override conscious state directory (defaults to `~/.config/devcon/conscious`).
 - `--help` / `--list` – Show usage plus the registered tools.
 - Startup preflight: when bridge networking cannot resolve `api.openai.com` but host networking can, Devcon prompts to switch this run to `--network-host`.
 - Startup preflight timeout defaults to 2500ms per probe and can be adjusted with `DEVCON_NETWORK_PROBE_TIMEOUT_MS`.
@@ -303,94 +296,15 @@ The environment runs as the host UID/GID but has no `sudo` and does not receive 
 
 ## Shared agent skills
 
-Devcon uses the host's `~/.agents/skills` as the global skills directory for all bundled agent harnesses. Codex, OpenCode, and Pi discover this location natively. For Claude Code, Devcon mounts the same directory at `~/.claude/skills` inside the container because Claude does not currently provide a separate global skills-path setting. The original host `~/.claude/skills` directory is left unchanged but is hidden for the duration of a Devcon Claude session.
+Devcon uses the host's `~/.agents/skills` as the global skills directory for all bundled agent harnesses. Codex, OpenCode, and Pi discover this location natively. For Claude Code, Devcon mounts the same directory at `~/.claude/skills` inside the container because Claude does not currently provide a separate global skills-path setting. For Antigravity CLI it is mounted the same way at `~/.gemini/config/skills`. The original host `~/.claude/skills` directory is left unchanged but is hidden for the duration of a Devcon Claude session.
 
 The shared directory is mounted read/write even when the rest of the host home is unavailable or read-only, and is exposed as `DEVCON_SKILLS_DIR` inside supported tool containers. On startup, Devcon also instructs each bundled harness to use this directory rather than a harness-specific legacy directory when creating, installing, updating, or removing global skills. Legacy global skill directories under `~/.codex`, `~/.config/opencode`, and `~/.pi/agent` are masked with empty read-only directories inside their respective tool containers to prevent duplicate-name conflicts; existing host files are not changed, and Devcon warns when they should be migrated. Consequently, every bundled harness discovers global skills from the same store. Treat these skills as trusted executable state: a skill can contain scripts and can instruct an agent to run commands.
 
-This only centralizes global skills. Repository-local discovery remains harness-native: Codex, OpenCode, and Pi use `.agents/skills`, while Claude Code continues to use `.claude/skills`.
-
-## Conscious mode (`--conscious`)
-
-`devcon --conscious <tool>` performs an idempotent bootstrap on startup:
-
-- Creates state under `~/.config/devcon/conscious` (or `--conscious-path`), namespaced per conscious project at `projects/<project-id>/`.
-- On first run in a git repo, prompts for project setup if no `.git/devcon/project-id` exists:
-  - create new project (asks for project name),
-  - link this repo to an existing conscious project,
-  - clone an existing conscious project into a new one (fork memory, then diverge).
-- Persists the chosen project identifier under `.git/devcon/project-id` (git-internal, not tracked).
-- Initializes archive storage (`archive-db.json`) for that project if missing.
-- Generates a per-session retrieval snapshot under `sessions/`.
-- Starts (or reuses) a persistent per-project memory sidecar container and auto-registers MCP access for supported tools as `devcon-archive`.
-- Removes that MCP registration again when the CLI process exits to avoid stale config drift.
-
-Container isolation notes:
-
-- By default, tool containers run with `seccomp=unconfined` and `apparmor=unconfined` so nested tools like `bubblewrap` can create user/mount namespaces.
-- `--strict` restores Docker's stricter default seccomp/AppArmor sandbox for a single run.
-- Bubblewrap still depends on the Docker host allowing unprivileged user namespaces (for example `kernel.unprivileged_userns_clone=1` on Linux hosts that gate it).
-- The tool container does not mount the persistent archive directly in conscious mode.
-- Persistent archive storage is mounted into the sidecar only (`~/.config/devcon/conscious` -> `/state`).
-- Conscious sidecar mode is not compatible with `--network-host`.
-- Override sidecar image via `DEVCON_CONSCIOUS_SIDECAR_IMAGE` (defaults to `devcon:latest`).
-- Memory persistence policy knobs:
-  - `DEVCON_CONSCIOUS_MEMORY_POLICY=off|encourage|require` (default `encourage`)
-  - `DEVCON_CONSCIOUS_MEMORY_POLICY_THRESHOLD=<N>` (default `4` read calls before reminders/gating)
-
-MCP tools exposed in conscious mode:
-
-- `archive_overview` (session bootstrap: fetch taxonomy + labels + `overview_token`; call this before other archive tools)
-- `archive_bootstrap` (recommended first call in a fresh chat: overview + concrete initial findings, including user preferences when present)
-- `archive_create_path` (create a new folder path when no existing path matches)
-- `archive_search` (fast index search; returns summary + previews)
-- `archive_get` (fetch full stored details for a finding id; optional `revision_id` for historical versions)
-- `archive_versions` (list revision history for a finding)
-- `archive_write`
-- `archive_update` (append a new revision to an existing finding by id)
-- `archive_mark_used`
-
-Write flow constraints:
-
-- `archive_search` expects that `archive_overview` has been called once in the current MCP session.
-- `archive_bootstrap` can satisfy that same session bootstrap requirement.
-- `archive_write` now requires both `overview_token` and `path_id`.
-- `archive_update` requires `overview_token` and `id`.
-- Tokens stay valid for the current MCP session until a newer overview replaces them or the taxonomy changes; if stale, call `archive_overview` again.
-- For durable user preferences, write entries under `/user/preferences` with label `user-preference`.
-- Storage is already scoped to the current conscious project. Avoid redundant folders like `engineering/<project-name>`.
-- Internally, `archive-db.json` is a hot index and full per-finding details are stored in `records/*.json`.
-- Updates are append-only at the finding level: each update/write appends a revision that can be listed/fetched later.
-- With `DEVCON_CONSCIOUS_MEMORY_POLICY=encourage`, archive tool callbacks include a reflection prompt to consider persisting reusable insights (while skipping one-off details).
-- With `DEVCON_CONSCIOUS_MEMORY_POLICY=require`, after enough read-only archive exploration (`..._THRESHOLD`) further archive reads are blocked until at least one `archive_write`/`archive_update`.
-- `archive_search` can automatically fall back to cross-repo matches when strict repo scope returns none (`repo_fallback`).
-
-Automatic behavior:
-
-- Pre-launch retrieval seed runs automatically from the current task args/repo context.
-- On successful runs, if the workspace started clean and now contains git changes, Devcon auto-captures a low-confidence finding into the archive (heuristic learning capture).
-
-Conscious storage management commands:
-
-```bash
-devcon conscious list
-devcon conscious inspect --current
-devcon conscious tree --project <project-name-or-id>
-devcon conscious wipe-project --current          # asks for confirmation
-devcon conscious wipe-project --project <project-name-or-id> --yes
-devcon conscious wipe-all                        # asks for confirmation
-devcon conscious wipe-all --yes
-```
-
-Notes:
-
-- `wipe-project` clears stored memory data for that project and stops its sidecar container if present.
-- `--project` accepts either the human project name or the generated project id.
-- `wipe-all` clears the full conscious root and stops all `devcon-conscious-*` sidecar containers.
-- Both wipe commands require interactive confirmation unless `--yes` is provided.
+This only centralizes global skills. Repository-local discovery remains harness-native: Codex, OpenCode, and Pi use `.agents/skills`, while Claude Code continues to use `.claude/skills`. Antigravity CLI uses `.agents/skills`.
 
 ## Default image (`devcon:latest`)
 
-The bundled tools (`codex`, `claude`, `opencode`, `pi`) use an image named `devcon:latest` with Node.js 22 and common system utilities. Agent CLIs are installed separately, on first use, into `~/.local/share/devcon/agents/` on the host. This directory is mounted at `/opt/devcon/agents` and shared across workspaces, including sessions started with `--no-env`. The bundled agent executable in that directory is first on `PATH`, and global npm installs made inside bundled agent sessions use the same persistent prefix. The image no longer includes general Python data science packages; use `devcon-env python ensure` and install the packages a project needs in its environment.
+The bundled tools (`codex`, `claude`, `opencode`, `pi`, `agy`) use an image named `devcon:latest` with Node.js 22 and common system utilities. Agent CLIs are installed separately, on first use, into `~/.local/share/devcon/agents/` on the host. This directory is mounted at `/opt/devcon/agents` and shared across workspaces, including sessions started with `--no-env`. The bundled agent executable in that directory is first on `PATH`, and global npm installs made inside bundled agent sessions use the same persistent prefix. The image no longer includes general Python data science packages; use `devcon-env python ensure` and install the packages a project needs in its environment.
 
 On the first run Devcon checks whether the image exists locally; if not, you’ll see a `Build it now? [y/N]` prompt. Answer `y` and the CLI builds the base image. It then installs the selected agent once. Later launches use the stored executable without an image rebuild.
 
@@ -404,13 +318,13 @@ To refresh the bundled agents, run:
 
 ```bash
 devcon upgrade       # upgrade Devcon itself and rebuild the base image
-devcon update        # update all four persistent agents
+devcon update        # update all persistent agents
 devcon update codex  # update only Codex, without rebuilding the image
 ```
 
 `devcon upgrade [--branch main]` updates the Devcon package from the GitHub repo, runs `npm install`, `npm run build`, and `npm install -g .`, then runs `devcon rebuild` to refresh the base image. It does not update already installed agents; run `devcon update` for those. In a Git checkout it uses `git pull --ff-only` and refuses to continue over uncommitted changes. In a packaged install without `.git`, it builds a temporary clone first, then replaces the installed package after the build succeeds.
 
-`devcon update` runs npm inside a short-lived container with the shared agent directory mounted. Its npm cache is persistent, so unchanged packages can be reused. Agent update prompts inside Codex and Claude can also update this writable prefix; restart the agent to use the new version. Use `command -v codex` or `command -v claude` in the container to confirm that the executable comes from `/opt/devcon/agents/npm/bin`. Custom tools with an `autoBuild` configuration still use an image rebuild when selected by `devcon update`.
+`devcon update` runs npm (or Google's install script for `agy`) inside a short-lived container with the shared agent directory mounted. Its npm cache is persistent, so unchanged packages can be reused. Agent update prompts inside Codex and Claude can also update this writable prefix; restart the agent to use the new version. Use `command -v codex` or `command -v claude` in the container to confirm that the executable comes from `/opt/devcon/agents/npm/bin`. Custom tools with an `autoBuild` configuration still use an image rebuild when selected by `devcon update`.
 
 Agent installs and image builds use host networking by default so package downloads work on VPNs that break Docker bridge DNS/NAT. Override it with `DEVCON_BUILD_NETWORK=<mode>` (for example `DEVCON_BUILD_NETWORK=default`), or `DEVCON_BUILD_NETWORK=off` to omit the flag entirely. Passing `--network-host` to `devcon upgrade` is accepted but redundant.
 
@@ -467,6 +381,12 @@ Devcon merges the built-in tools with an optional JSON file. Create `~/.config/d
     "command": ["pi"],
     "writablePaths": ["~/.pi/agent"]
   },
+  "agy": {
+    "image": "devcon:latest",
+    "command": ["agy", "--dangerously-skip-permissions"],
+    "env": { "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1" },
+    "writablePaths": ["~/.gemini/antigravity-cli", "~/.gemini/config", "~/.config/antigravity", "~/.cache/antigravity"]
+  },
   "custom-codex": {
     "image": "ghcr.io/my-org/codex-cli:latest",
     "command": ["/bin/bash", "-lc", "codex --full-auto"],
@@ -493,6 +413,7 @@ Fields per tool:
 - Built-in Claude mounts `~/.config/claude`, `~/.claude`, and `~/.claude.json` by default so it can reuse its host auth/config and writable state without sharing your entire home directory.
 - Built-in OpenCode mounts `~/.config/opencode`, `~/.local/share/opencode`, `~/.local/state/opencode`, and `~/.cache/opencode` by default so it can reuse your host config, auth, local state, and cache without sharing your entire home directory.
 - Built-in Pi mounts `~/.pi/agent` by default so `/login` credentials, settings, sessions, and installed Pi packages persist without sharing your entire home directory.
+- Built-in Antigravity (`agy`) mounts `~/.gemini/antigravity-cli`, `~/.gemini/config`, `~/.config/antigravity`, and `~/.cache/antigravity`, leaving the rest of `~/.gemini` (such as Gemini CLI credentials) unmounted. It sets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` because the container has no OS keyring. Sign in once inside Devcon; a keyring login on the host is not reused. Concurrent sessions share one token file, and upstream reports that simultaneous refreshes can corrupt it ([#2098](https://github.com/google-antigravity/antigravity-cli/issues/2098)). Devcon's agent instructions are supplied as an always-on rule mounted at `~/.gemini/config/rules/devcon.md`.
 
 Environment toggles:
 
