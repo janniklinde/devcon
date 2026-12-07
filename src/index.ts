@@ -105,6 +105,7 @@ interface StartupHistory {
 
 interface PersistentEnvironment extends EnvironmentRecord {
   hostPath: string;
+  usedBytes: number;
 }
 
 interface CoordSession {
@@ -204,6 +205,8 @@ const DEFAULT_DOCKER_BUILD_NETWORK = 'host';
 const PORTABLE_TERMS = new Set(['xterm', 'xterm-256color', 'screen', 'screen-256color', 'linux', 'vt100', 'dumb']);
 const TERMINAL_COLOR_ENV = ['COLORTERM', 'NO_COLOR', 'CLICOLOR', 'CLICOLOR_FORCE', 'FORCE_COLOR', 'COLORFGBG'];
 const NETWORK_CHECK_HOST = 'api.openai.com';
+const NETWORK_PROBE_CACHE_PATH = path.join(os.homedir(), '.config', 'devcon', 'network-probe.json');
+const NETWORK_PROBE_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const NETWORK_PROBE_TIMEOUT_MS = parsePositiveIntEnv(process.env.DEVCON_NETWORK_PROBE_TIMEOUT_MS, 2500);
 const WEB_DEFAULT_HOST = '0.0.0.0';
 const WEB_DEFAULT_PORT = 7682;
@@ -966,6 +969,14 @@ function environmentDiskUsage(root: string): number {
   if (!existsSync(root)) {
     return 0;
   }
+  // GNU du is much faster than an lstat walk over large package caches.
+  const du = spawnSync('du', ['-sb', root], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  if (du.status === 0) {
+    const bytes = Number.parseInt(du.stdout, 10);
+    if (Number.isFinite(bytes)) {
+      return bytes;
+    }
+  }
   let total = 0;
   const stack = [root];
   while (stack.length > 0) {
@@ -995,14 +1006,14 @@ function environmentPath(id: string): string {
   return path.join(ENVIRONMENT_STORAGE_PATH, id);
 }
 
-function materializeEnvironment(record: EnvironmentRecord): PersistentEnvironment {
+function materializeEnvironment(record: EnvironmentRecord): { hostPath: string } {
   const hostPath = environmentPath(record.id);
   mkdirSync(hostPath, { recursive: true, mode: 0o700 });
   chmodSync(hostPath, 0o700);
   for (const relative of ['bin', 'cache', 'java', 'npm', 'cargo', 'rustup', 'maven', 'gradle']) {
     mkdirSync(path.join(hostPath, relative), { recursive: true });
   }
-  return { ...record, hostPath };
+  return { hostPath };
 }
 
 function findEnvironment(registry: EnvironmentRegistry, reference: string): EnvironmentRecord {
@@ -1082,10 +1093,9 @@ function resolvePersistentEnvironment(cwd: string, requestedName: string | undef
       }
     }
   }
-  const environment = dryRun
-    ? { ...record, hostPath: environmentPath(record.id) }
-    : materializeEnvironment(record);
-  const used = environmentDiskUsage(environment.hostPath);
+  const hostPath = dryRun ? environmentPath(record.id) : materializeEnvironment(record).hostPath;
+  const environment: PersistentEnvironment = { ...record, hostPath, usedBytes: environmentDiskUsage(hostPath) };
+  const used = environment.usedBytes;
   if (used > environment.maxBytes) {
     throw new Error(`Environment "${environment.name}" uses ${formatBytes(used)}, above its ${formatBytes(environment.maxBytes)} soft limit. Clean it or increase the limit before launching.`);
   }
@@ -2307,6 +2317,40 @@ function probeContainerHostResolution(image: string, useHostNetwork: boolean): N
   return 'unreachable';
 }
 
+// A bridge probe costs a full container start, so remember a successful result
+// until the host's DNS configuration (e.g. VPN on/off) or the image changes.
+function networkProbeCacheKey(image: string): string {
+  const hash = createHash('sha256').update(image);
+  for (const file of ['/etc/resolv.conf', '/run/systemd/resolve/resolv.conf']) {
+    try {
+      hash.update(file).update(readFileSync(file));
+    } catch {
+      // Missing files are part of the fingerprint too.
+    }
+  }
+  return hash.digest('hex');
+}
+
+function bridgeNetworkKnownGood(key: string): boolean {
+  try {
+    const cached = JSON.parse(readFileSync(NETWORK_PROBE_CACHE_PATH, 'utf8')) as { key?: string; checkedAt?: number };
+    return cached.key === key
+      && typeof cached.checkedAt === 'number'
+      && Date.now() - cached.checkedAt < NETWORK_PROBE_CACHE_TTL_MS;
+  } catch {
+    return false;
+  }
+}
+
+function rememberBridgeNetworkGood(key: string): void {
+  try {
+    mkdirSync(path.dirname(NETWORK_PROBE_CACHE_PATH), { recursive: true, mode: 0o700 });
+    writeFileSync(NETWORK_PROBE_CACHE_PATH, `${JSON.stringify({ key, checkedAt: Date.now() })}\n`, { mode: 0o600 });
+  } catch {
+    // Caching is an optimization only.
+  }
+}
+
 async function maybeEnableHostNetwork(
   image: string,
   networkHostRequested: boolean,
@@ -2319,8 +2363,15 @@ async function maybeEnableHostNetwork(
     return networkHostRequested;
   }
 
+  const cacheKey = networkProbeCacheKey(image);
+  if (bridgeNetworkKnownGood(cacheKey)) {
+    return networkHostRequested;
+  }
   const bridgeProbe = probeContainerHostResolution(image, false);
   if (bridgeProbe === 'reachable' || bridgeProbe === 'unsupported') {
+    if (bridgeProbe === 'reachable') {
+      rememberBridgeNetworkGood(cacheKey);
+    }
     return networkHostRequested;
   }
 
@@ -2994,6 +3045,21 @@ function usesManagedAgentInstall(name: string, tool: ToolDefinition): boolean {
     && tool.command?.[0] === name);
 }
 
+// Older Devcon versions cached every agent tarball here, which grew to gigabytes.
+function pruneAgentNpmCache(): void {
+  const cacheDir = path.join(AGENT_STORAGE_PATH, 'cache', 'npm');
+  if (!existsSync(cacheDir)) {
+    return;
+  }
+  const bytes = environmentDiskUsage(cacheDir);
+  try {
+    rmSync(cacheDir, { recursive: true, force: true });
+    console.log(`Pruned the shared agent npm cache (${formatBytes(bytes)}).`);
+  } catch (error) {
+    console.warn(`Unable to prune ${cacheDir}:`, error instanceof Error ? error.message : error);
+  }
+}
+
 function agentExecutablePath(name: string): string {
   return path.join(AGENT_STORAGE_PATH, 'npm', 'bin', name);
 }
@@ -3010,12 +3076,13 @@ async function installManagedAgent(name: string, image: string, dryRun: boolean)
     return;
   }
   mkdirSync(path.join(AGENT_STORAGE_PATH, 'npm'), { recursive: true, mode: 0o700 });
-  mkdirSync(path.join(AGENT_STORAGE_PATH, 'cache', 'npm'), { recursive: true, mode: 0o700 });
   const args = [
     'run', '--rm', '--user', `${process.getuid?.() ?? 1000}:${process.getgid?.() ?? 1000}`,
     '--mount', `type=bind,source=${AGENT_STORAGE_PATH},target=${AGENT_CONTAINER_PATH}`,
     '-e', `NPM_CONFIG_PREFIX=${AGENT_NPM_PREFIX}`,
-    '-e', `NPM_CONFIG_CACHE=${AGENT_CONTAINER_PATH}/cache/npm`,
+    // Agent packages ship large native binaries; keep their tarballs out of
+    // persistent storage by caching inside the throwaway install container.
+    '-e', 'NPM_CONFIG_CACHE=/tmp/npm-cache',
     '-e', 'HOME=/tmp',
     '--entrypoint', packageName ? 'npm' : '/bin/bash',
   ];
@@ -3061,6 +3128,7 @@ async function handleUpdateCommand(
   }
 
   const specs = new Map<string, { spec: AutoBuildConfig; toolNames: string[] }>();
+  let installedManagedAgent = false;
   for (const name of requested) {
     const tool = tools[name];
     if (!tool) {
@@ -3072,6 +3140,7 @@ async function handleUpdateCommand(
       } else {
         await ensureImageAvailable(tool.image, tool.autoBuild);
         await installManagedAgent(name, tool.image, false);
+        installedManagedAgent = true;
       }
       continue;
     }
@@ -3090,6 +3159,10 @@ async function handleUpdateCommand(
         toolNames: [name],
       });
     }
+  }
+
+  if (installedManagedAgent) {
+    pruneAgentNpmCache();
   }
 
   if (specs.size === 0) {
@@ -3602,13 +3675,15 @@ function buildDockerArgs(options: {
     dockerArgs.push('-e', `PATH=${agentBin}/usr/local/sbin:/usr/local/bin:${ENVIRONMENT_CONTAINER_PATH}/python/bin:${ENVIRONMENT_CONTAINER_PATH}/java/current/bin:${ENVIRONMENT_CONTAINER_PATH}/bin:${ENVIRONMENT_CONTAINER_PATH}/npm/bin:${ENVIRONMENT_CONTAINER_PATH}/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin`);
 
     environmentInstructions = buildEnvironmentAgentInstructions(options.environment, options.managedAgentInstall);
-    console.log(`Persistent environment enabled: ${options.environment.name} (${formatBytes(environmentDiskUsage(options.environment.hostPath))} / ${formatBytes(options.environment.maxBytes)} soft limit).`);
+    console.log(`Persistent environment enabled: ${options.environment.name} (${formatBytes(options.environment.usedBytes)} / ${formatBytes(options.environment.maxBytes)} soft limit).`);
   }
 
   if (options.managedAgentInstall) {
     dockerArgs.push('--mount', `type=bind,source=${AGENT_STORAGE_PATH},target=${AGENT_CONTAINER_PATH}`);
     dockerArgs.push('-e', `NPM_CONFIG_PREFIX=${AGENT_NPM_PREFIX}`);
-    dockerArgs.push('-e', `NPM_CONFIG_CACHE=${AGENT_CONTAINER_PATH}/cache/npm`);
+    // With an environment, npm/npx downloads count toward that workspace's budget
+    // instead of silently growing the shared agent storage.
+    dockerArgs.push('-e', `NPM_CONFIG_CACHE=${options.environment ? ENVIRONMENT_CONTAINER_PATH : AGENT_CONTAINER_PATH}/cache/npm`);
     if (!options.environment) {
       dockerArgs.push('-e', `PATH=${AGENT_NPM_PREFIX}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`);
     }
@@ -4059,105 +4134,27 @@ async function main(): Promise<void> {
   }
 
   const extraMounts = resolveExtraMounts(options.mountPaths, cwd);
-  const tool = tools[options.toolName];
-
-  if (options.toolName === 'run') {
-    ensureDockerAvailable();
-    if (options.gpu && !options.dryRun) {
-      ensureNvidiaGpuSupport();
-    }
-    if (options.cgroup && !options.dryRun) {
-      ensureCgroupDelegationSupported();
-    }
-    const persistentEnvironment = resolvePersistentEnvironment(cwd, options.environmentName, options.disableEnvironment, options.dryRun);
+  const isShell = options.toolName === 'run';
+  let tool: ToolDefinition;
+  let autoBuild: AutoBuildConfig | undefined;
+  if (isShell) {
     const image = options.imageOverride ?? DEFAULT_IMAGE_TAG;
-    await ensureImageAvailable(image, image === DEFAULT_IMAGE_TAG ? DEFAULT_AUTO_BUILD : undefined);
-    const networkHost = await maybeEnableHostNetwork(image, options.networkHost, options.dryRun);
-    const coordSession = options.coordGroup
-      ? registerCoordSession({
-        group: options.coordGroup,
-        tool: options.toolName,
-        cwd,
-        envName: persistentEnvironment?.name,
-        gpu: options.gpu,
-        cgroup: options.cgroup,
-        networkHost,
-        label: options.label,
-        dryRun: options.dryRun,
-      })
-      : undefined;
-
-    const toolDef: ToolDefinition = {
+    tool = {
       image,
       command: options.toolArgs.length === 0 ? ['/bin/bash'] : [],
       description: 'Interactive shell',
     };
-
-    const launch = buildDockerArgs({
-      webMode: options.webMode,
-      cwd,
-      toolName: options.toolName,
-      tool: toolDef,
-      toolArgs: options.toolArgs,
-      extraMounts,
-      shareHome: options.shareHome,
-      strictSandbox: options.strictSandbox,
-      image,
-      allowGit: options.allowGit,
-      localGit: options.localGit,
-      hideGit: options.hideGit,
-      tempGit: options.tempGit,
-      forceIpv4: options.forceIpv4,
-      networkHost,
-      gpu: options.gpu,
-      cgroup: options.cgroup,
-      environment: persistentEnvironment,
-      coordSession,
-      dryRun: options.dryRun,
-    });
-
-    if (options.webMode) {
-      await launchWebModeSession(options, cwd, launch);
-      if (!options.dryRun) {
-        tryRecordStartupCommand(cwd, argv);
-      }
+    autoBuild = image === DEFAULT_IMAGE_TAG ? DEFAULT_AUTO_BUILD : undefined;
+  } else {
+    const configured = tools[options.toolName];
+    if (!configured) {
+      console.error(`Unknown tool "${options.toolName}".`);
+      printHelp(tools);
+      process.exitCode = 1;
       return;
     }
-
-    if (options.dryRun) {
-      console.log([launch.command, ...launch.args].join(' '));
-      launch.cleanup();
-      return;
-    }
-
-    const child = spawn(launch.command, launch.args, { stdio: 'inherit' });
-    child.once('spawn', () => tryRecordStartupCommand(cwd, argv));
-    const terminate = (): void => {
-      child.kill('SIGINT');
-    };
-
-    process.on('SIGINT', terminate);
-    process.on('SIGTERM', terminate);
-
-    child.on('exit', (code) => {
-      warnEnvironmentBudget(persistentEnvironment);
-      launch.cleanup();
-      process.exit(code ?? 1);
-    });
-
-    child.on('error', (error) => {
-      launch.cleanup();
-      console.error('Failed to start docker:', error instanceof Error ? error.message : error);
-      process.exit(1);
-    });
-    return;
-  }
-
-  if (!tool) {
-    console.error(`Unknown tool "${options.toolName}".`);
-    printHelp(tools);
-    process.exitCode = 1;
-    return;
+    tool = configured;
+    autoBuild = options.imageOverride ? undefined : tool.autoBuild;
   }
 
   ensureDockerAvailable();
@@ -4170,11 +4167,13 @@ async function main(): Promise<void> {
 
   const persistentEnvironment = resolvePersistentEnvironment(cwd, options.environmentName, options.disableEnvironment, options.dryRun);
 
-  console.log(`Preparing to launch tool "${options.toolName}" using image "${tool.image}"...`);
+  if (!isShell) {
+    console.log(`Preparing to launch tool "${options.toolName}" using image "${tool.image}"...`);
+  }
 
   const image = options.imageOverride ?? tool.image;
-  await ensureImageAvailable(image, options.imageOverride ? undefined : tool.autoBuild);
-  const managedAgentInstall = !options.imageOverride && usesManagedAgentInstall(options.toolName, tool);
+  await ensureImageAvailable(image, autoBuild);
+  const managedAgentInstall = !isShell && !options.imageOverride && usesManagedAgentInstall(options.toolName, tool);
   if (managedAgentInstall && !existsSync(agentExecutablePath(options.toolName))) {
     await installManagedAgent(options.toolName, image, options.dryRun);
   }
