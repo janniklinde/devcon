@@ -158,6 +158,9 @@ const AGENT_PACKAGES: Record<string, string> = {
   opencode: 'opencode-ai',
   pi: '@earendil-works/pi-coding-agent',
 };
+// npm agents whose postinstall script places the native binary; all others are
+// installed with --ignore-scripts.
+const AGENT_PACKAGES_REQUIRING_SCRIPTS = new Set(['claude', 'opencode']);
 // Agents that are not distributed through npm. The installer must accept --dir and
 // place an executable named after the tool there.
 const AGENT_INSTALLERS: Record<string, string> = {
@@ -3022,7 +3025,7 @@ async function installManagedAgent(name: string, image: string, dryRun: boolean)
   }
   if (packageName) {
     args.push(image, 'install', '-g');
-    if (name !== 'claude') {
+    if (!AGENT_PACKAGES_REQUIRING_SCRIPTS.has(name)) {
       args.push('--ignore-scripts');
     }
     args.push(`${packageName}@latest`);
