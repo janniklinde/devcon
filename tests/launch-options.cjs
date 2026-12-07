@@ -142,6 +142,17 @@ try {
     fs.rmSync(configPath);
   }
 
+  // --version and doctor work against the fake docker.
+  {
+    const version = devcon(['--version']);
+    assert.equal(version.stdout.trim(), require('../package.json').version);
+    const doctor = devcon(['doctor']);
+    assert.equal(doctor.status, 0, doctor.stderr + doctor.stdout);
+    assert.match(doctor.stdout, /^ok +docker:/m);
+    assert.match(doctor.stdout, /^ok +project config: none$/m);
+    assert.notEqual(devcon(['--memory', '1g', 'doctor']).status, 0);
+  }
+
   console.log('launch option tests passed');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

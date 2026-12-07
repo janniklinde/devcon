@@ -10,6 +10,8 @@
   },
   "scripts": {
     "build": "tsc",
+    "test": "npm run build && node tests/cgroup-bootstrap.cjs && node tests/persistent-agents.cjs && node tests/coord.cjs && node tests/launch-options.cjs && npm run lint:sh",
+    "lint:sh": "node --check docker/devcon/devcon-coord && bash -n docker/devcon/devcon-env && (command -v shellcheck >/dev/null && shellcheck -S warning docker/devcon/devcon-env || echo \"shellcheck not installed; syntax check only\")",
     "test:cgroup": "npm run build && node tests/cgroup-bootstrap.cjs",
     "test:agents": "npm run build && node tests/persistent-agents.cjs",
     "test:coord": "npm run build && node tests/coord.cjs",

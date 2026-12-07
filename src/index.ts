@@ -1488,6 +1488,7 @@ const SUBCOMMAND_ALLOWED_FLAGS: Record<string, string[]> = {
   sensitive: ['--dry-run'],
   'skip-scan': ['--dry-run'],
   webhub: ['--dry-run'],
+  doctor: [],
 };
 
 function parsePortNumber(raw: string, flag: string): number {
@@ -3571,6 +3572,7 @@ function printHelp(tools: ToolMap): void {
   console.log('  devcon rebuild [tool ...]');
   console.log('  devcon sensitive <list|add|remove> [pattern]');
   console.log('  devcon skip-scan <list|add|remove> [dir]');
+  console.log('  devcon doctor | devcon --version');
   console.log('  devcon env <list|create|use|attach|clone|set-size|inspect|delete> [options]');
   console.log('  devcon coord [status|messages|post|locks|unlock] [--group NAME]');
   console.log('  devcon webhub --allow <path> [--allow <path> ...] [--host 0.0.0.0] [--port 7690] [--password <pass>]\n');
@@ -3616,6 +3618,7 @@ function printHelp(tools: ToolMap): void {
   console.log('  rebuild       Fully rebuild Docker images for one or more tools (no cache)');
   console.log('  sensitive     List/add/remove sensitive-path patterns that get masked in containers');
   console.log('  skip-scan     List/add/remove directory names skipped during sensitive-pattern scanning');
+  console.log('  doctor        Check docker, the image, SSH agent, and the project config; exit 1 on failures');
   console.log('  env           Create, select, clone, inspect, or delete persistent development environments');
   console.log('  coord         Inspect peer sessions, post board messages, or manage cooperative resource locks from the host');
   console.log('  webhub        Start a browser hub that can launch/manage --web sessions in whitelisted directories');
@@ -4149,8 +4152,60 @@ ${initScriptLines.join('\n')}
   };
 }
 
+function readPackageVersion(): string {
+  const pkg = JSON.parse(readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
+  return String(pkg.version);
+}
+
+function handleDoctorCommand(args: string[], cwd: string): void {
+  if (args.length > 0) {
+    throw new Error('Usage: devcon doctor');
+  }
+  let failures = 0;
+  const report = (ok: boolean | 'warn', label: string, detail: string): void => {
+    if (ok === false) {
+      failures += 1;
+    }
+    console.log(`${ok === true ? 'ok  ' : ok === 'warn' ? 'warn' : 'FAIL'}  ${label}: ${detail}`);
+  };
+
+  report(true, 'devcon', `${readPackageVersion()} (${path.resolve(__dirname, '..')})`);
+  const info = spawnSync('docker', ['info', '--format', '{{.ServerVersion}} cgroup v{{.CgroupVersion}}'], { encoding: 'utf8' });
+  const dockerOk = info.status === 0;
+  report(dockerOk, 'docker', dockerOk ? info.stdout.trim() : (info.stderr || 'docker not found').trim().split('\n')[0]);
+  if (dockerOk) {
+    const image = spawnSync('docker', ['image', 'inspect', '--format', '{{.Created}}', DEFAULT_IMAGE_TAG], { encoding: 'utf8' });
+    report(image.status === 0 || 'warn', 'image', image.status === 0
+      ? `${DEFAULT_IMAGE_TAG} built ${image.stdout.trim()}`
+      : `${DEFAULT_IMAGE_TAG} missing; it is built on first launch`);
+  }
+  try {
+    report(true, 'ssh agent', `${resolveSshAgentSocket()} (usable with --ssh-agent)`);
+  } catch (error) {
+    report('warn', 'ssh agent', error instanceof Error ? error.message.replace(/^--ssh-agent[: ]*/, '') : String(error));
+  }
+  try {
+    const config = loadProjectConfig(cwd);
+    if (!config) {
+      report(true, 'project config', 'none');
+    } else {
+      const trusted = loadTrustedProjectConfigs()[config.path] === config.hash;
+      report(trusted || 'warn', 'project config', `${config.path} ${trusted ? 'trusted' : 'not yet trusted (approve on next interactive launch)'}: ${config.args.join(' ') || '(empty)'}`);
+    }
+  } catch (error) {
+    report(false, 'project config', error instanceof Error ? error.message : String(error));
+  }
+  if (failures > 0) {
+    process.exitCode = 1;
+  }
+}
+
 async function main(): Promise<void> {
   let argv = process.argv.slice(2);
+  if (argv.length === 1 && (argv[0] === '--version' || argv[0] === 'version')) {
+    console.log(readPackageVersion());
+    return;
+  }
   if (argv[0] === 'resume') {
     if (argv.length !== 1) {
       throw new Error('Usage: devcon resume');
@@ -4200,6 +4255,9 @@ async function main(): Promise<void> {
         return;
       case 'skip-scan':
         handleSkipScanCommand(cliOptions.toolArgs);
+        return;
+      case 'doctor':
+        handleDoctorCommand(cliOptions.toolArgs, cwd);
         return;
       case 'webhub':
         await handleWebhubCommand(cliOptions.toolArgs, cwd, cliOptions.dryRun, Object.keys(tools));
