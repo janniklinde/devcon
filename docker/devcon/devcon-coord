@@ -1,0 +1,719 @@
+#!/usr/bin/env node
+'use strict';
+
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+
+const COORD_DIR = process.env.DEVCON_COORD_DIR || '/run/devcon/coord';
+const COORD_GROUP = process.env.DEVCON_COORD_GROUP || 'default';
+const SELF_SESSION_ID = process.env.DEVCON_SESSION_ID || (process.env.DEVCON_COORD_HOST === '1' ? 'host' : 'unknown');
+const SELF_TOOL = process.env.DEVCON_TOOL || (process.env.DEVCON_COORD_HOST === '1' ? 'host' : 'unknown');
+const SELF_WORKSPACE = process.env.DEVCON_COORD_WORKSPACE
+  || (process.env.DEVCON_WORKSPACE ? path.basename(process.env.DEVCON_WORKSPACE) : '');
+const SELF_LABEL = process.env.DEVCON_SESSION_LABEL || '';
+const IS_HOST = process.env.DEVCON_COORD_HOST === '1';
+
+const SESSIONS_DIR = path.join(COORD_DIR, 'sessions');
+const STATUS_DIR = path.join(COORD_DIR, 'status');
+const BOARD_DIR = path.join(COORD_DIR, 'board');
+const LOCKS_DIR = path.join(COORD_DIR, 'locks');
+const BOARD_FILE = path.join(BOARD_DIR, 'messages.jsonl');
+
+const MAX_BOARD_MESSAGES = 500;
+const MAX_MESSAGE_CHARS = 2000;
+const MAX_STATUS_CHARS = 500;
+const DEFAULT_LOCK_TTL_MS = 30 * 60 * 1000;
+const MAX_LOCK_TTL_MS = 24 * 60 * 60 * 1000;
+
+function usageError(message) {
+  console.error(message);
+  process.exit(2);
+}
+
+function validateIdentifier(value, label) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value)) {
+    usageError(`Invalid ${label} "${value}". Use 1-64 characters: letters, numbers, dot, underscore, or dash.`);
+  }
+}
+
+function parseDurationMs(raw) {
+  const match = String(raw || '').trim().match(/^(\d+)(ms|s|m|h|d)$/i);
+  if (!match) {
+    usageError(`Invalid duration "${raw}". Use a number with unit s, m, h, or d (e.g. 30m, 2h, 45s).`);
+  }
+  const amount = Number(match[1]);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    usageError(`Duration "${raw}" must be greater than zero.`);
+  }
+  const unit = match[2].toLowerCase();
+  const multipliers = {
+    ms: 1,
+    s: 1000,
+    m: 60 * 1000,
+    h: 60 * 60 * 1000,
+    d: 24 * 60 * 60 * 1000,
+  };
+  return amount * multipliers[unit];
+}
+
+function formatAge(isoTs) {
+  const ms = Date.now() - Date.parse(isoTs);
+  if (!Number.isFinite(ms) || ms < 0) return 'just now';
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  if (hr < 48) return `${hr}h${min % 60 ? `${min % 60}m` : ''} ago`;
+  return `${Math.floor(hr / 24)}d ago`;
+}
+
+function formatRemaining(isoTs) {
+  const ms = Date.parse(isoTs) - Date.now();
+  if (!Number.isFinite(ms) || ms <= 0) return 'expired';
+  const sec = Math.ceil(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.ceil(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${hr}h${remMin}m` : `${hr}h`;
+}
+
+function sleepSync(ms) {
+  const sab = new SharedArrayBuffer(4);
+  const view = new Int32Array(sab);
+  Atomics.wait(view, 0, 0, ms);
+}
+
+function withDirMutex(parentDir, fn) {
+  fs.mkdirSync(parentDir, { recursive: true });
+  const mutexDir = path.join(parentDir, '.mutex');
+  const deadline = Date.now() + 5000;
+  let acquired = false;
+  while (Date.now() < deadline) {
+    try {
+      fs.mkdirSync(mutexDir);
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        try {
+          const stat = fs.statSync(mutexDir);
+          if (Date.now() - stat.mtimeMs > 10000) {
+            fs.rmSync(mutexDir, { recursive: true, force: true });
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        sleepSync(20);
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!acquired) {
+    throw new Error(`Timed out waiting for coordination lock in ${parentDir}`);
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.rmSync(mutexDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
+function atomicWriteJson(filePath, data) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+function safeReadJson(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function isHostPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function readSessions() {
+  if (!fs.existsSync(SESSIONS_DIR)) return [];
+  const entries = fs.readdirSync(SESSIONS_DIR).filter((name) => name.endsWith('.json'));
+  const sessions = [];
+  for (const name of entries) {
+    const filePath = path.join(SESSIONS_DIR, name);
+    const data = safeReadJson(filePath);
+    if (!data || typeof data.sessionId !== 'string') continue;
+    if (IS_HOST && Number.isInteger(data.hostPid) && !isHostPidAlive(data.hostPid)) {
+      cleanupSessionFiles(data.sessionId);
+      continue;
+    }
+    sessions.push(data);
+  }
+  sessions.sort((a, b) => String(a.startedAt || '').localeCompare(String(b.startedAt || '')));
+  return sessions;
+}
+
+function readStatuses(activeSessionIds) {
+  const map = new Map();
+  if (!fs.existsSync(STATUS_DIR)) return map;
+  for (const name of fs.readdirSync(STATUS_DIR)) {
+    if (!name.endsWith('.json')) continue;
+    const filePath = path.join(STATUS_DIR, name);
+    const data = safeReadJson(filePath);
+    if (!data || typeof data.sessionId !== 'string') continue;
+    if (activeSessionIds && !activeSessionIds.has(data.sessionId)) {
+      if (IS_HOST) {
+        try { fs.rmSync(filePath, { force: true }); } catch {}
+      }
+      continue;
+    }
+    map.set(data.sessionId, data);
+  }
+  return map;
+}
+
+function isLockActive(lock, activeSessionIds) {
+  if (!lock || typeof lock.resource !== 'string' || typeof lock.ownerSessionId !== 'string') {
+    return false;
+  }
+  const expiresMs = Date.parse(lock.expiresAt);
+  if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
+    return false;
+  }
+  if (lock.ownerSessionId !== 'host' && activeSessionIds && !activeSessionIds.has(lock.ownerSessionId)) {
+    return false;
+  }
+  return true;
+}
+
+function readActiveLocks(activeSessionIds, pruneStale = false) {
+  if (!fs.existsSync(LOCKS_DIR)) return [];
+  const result = [];
+  for (const name of fs.readdirSync(LOCKS_DIR)) {
+    if (!name.endsWith('.json')) continue;
+    const filePath = path.join(LOCKS_DIR, name);
+    const lock = safeReadJson(filePath);
+    if (isLockActive(lock, activeSessionIds)) {
+      result.push(lock);
+    } else if (pruneStale) {
+      try { fs.rmSync(filePath, { force: true }); } catch {}
+    }
+  }
+  result.sort((a, b) => String(a.resource).localeCompare(String(b.resource)));
+  return result;
+}
+
+function readBoardMessages(options = {}) {
+  if (!fs.existsSync(BOARD_FILE)) return [];
+  let raw = '';
+  try {
+    raw = fs.readFileSync(BOARD_FILE, 'utf8');
+  } catch {
+    return [];
+  }
+  const cutoff = options.sinceMs ? Date.now() - options.sinceMs : undefined;
+  const topic = options.topic ? String(options.topic) : undefined;
+  const parsed = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const msg = JSON.parse(line);
+      if (!msg || typeof msg.text !== 'string') continue;
+      if (cutoff !== undefined) {
+        const tsMs = Date.parse(msg.ts);
+        if (!Number.isFinite(tsMs) || tsMs < cutoff) continue;
+      }
+      if (topic && msg.topic !== topic) continue;
+      parsed.push(msg);
+    } catch {
+      // ignore malformed line
+    }
+  }
+  const limit = options.limit ?? 20;
+  return limit > 0 ? parsed.slice(-limit) : parsed;
+}
+
+function cleanupSessionFiles(sessionId) {
+  validateIdentifier(sessionId, 'session ID');
+  try { fs.rmSync(path.join(SESSIONS_DIR, `${sessionId}.json`), { force: true }); } catch {}
+  try { fs.rmSync(path.join(STATUS_DIR, `${sessionId}.json`), { force: true }); } catch {}
+  if (fs.existsSync(LOCKS_DIR)) {
+    withDirMutex(LOCKS_DIR, () => {
+      for (const name of fs.readdirSync(LOCKS_DIR)) {
+        if (!name.endsWith('.json')) continue;
+        const filePath = path.join(LOCKS_DIR, name);
+        const lock = safeReadJson(filePath);
+        if (lock && lock.ownerSessionId === sessionId) {
+          try { fs.rmSync(filePath, { force: true }); } catch {}
+        }
+      }
+    });
+  }
+}
+
+function updateHostPid(sessionId, rawPid) {
+  validateIdentifier(sessionId, 'session ID');
+  const pid = Number.parseInt(rawPid, 10);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    usageError(`Invalid PID "${rawPid}".`);
+  }
+  const filePath = path.join(SESSIONS_DIR, `${sessionId}.json`);
+  const data = safeReadJson(filePath);
+  if (!data) return;
+  data.hostPid = pid;
+  atomicWriteJson(filePath, data);
+}
+
+function formatSessionFlags(flags) {
+  if (!flags || typeof flags !== 'object') return '';
+  const active = [];
+  if (flags.gpu) active.push('gpu');
+  if (flags.cgroup) active.push('cgroup');
+  if (flags.networkHost) active.push('network-host');
+  return active.length > 0 ? `[${active.join(', ')}]` : '';
+}
+
+function formatSender(entry) {
+  const parts = [entry.tool || 'unknown'];
+  if (entry.workspace) parts.push(entry.workspace);
+  if (entry.label) parts.push(`#${entry.label}`);
+  return `${parts.join('/')} (${entry.sessionId || entry.ownerSessionId})`;
+}
+
+function handleStatus(args) {
+  const asJson = args.includes('--json');
+  const sessions = readSessions();
+  const activeIds = new Set(sessions.map((s) => s.sessionId));
+  const statuses = readStatuses(activeIds);
+  const locks = fs.existsSync(LOCKS_DIR)
+    ? withDirMutex(LOCKS_DIR, () => readActiveLocks(activeIds, true))
+    : [];
+  const recentMessages = readBoardMessages({ limit: 5, sinceMs: 24 * 60 * 60 * 1000 });
+
+  const enrichedSessions = sessions.map((session) => {
+    const status = statuses.get(session.sessionId);
+    return {
+      ...session,
+      self: session.sessionId === SELF_SESSION_ID,
+      status: status ? status.status : null,
+      statusUpdatedAt: status ? status.updatedAt : null,
+    };
+  });
+
+  if (asJson) {
+    console.log(JSON.stringify({
+      group: COORD_GROUP,
+      selfSessionId: SELF_SESSION_ID,
+      sessions: enrichedSessions,
+      locks,
+      recentMessages,
+    }, null, 2));
+    return;
+  }
+
+  console.log(`Devcon coordination group: ${COORD_GROUP}${IS_HOST ? ' (host)' : ` (self: ${SELF_SESSION_ID})`}`);
+  console.log(`\nActive sessions (${enrichedSessions.length}):`);
+  if (enrichedSessions.length === 0) {
+    console.log('  (none)');
+  } else {
+    for (const s of enrichedSessions) {
+      const marker = s.self ? '*' : ' ';
+      const labelPart = s.label ? ` label=${s.label}` : '';
+      const envPart = s.envName ? ` env=${s.envName}` : '';
+      const flagsPart = formatSessionFlags(s.flags);
+      const startedPart = s.startedAt ? ` started ${formatAge(s.startedAt)}` : '';
+      console.log(`${marker} ${s.sessionId}  ${s.tool}  workspace=${s.workspace || '-'}${envPart}${labelPart}${flagsPart ? ` ${flagsPart}` : ''}${startedPart}`);
+      if (s.status) {
+        console.log(`    status (${formatAge(s.statusUpdatedAt)}): ${s.status}`);
+      }
+    }
+  }
+
+  console.log(`\nActive resource locks (${locks.length}):`);
+  if (locks.length === 0) {
+    console.log('  (none)');
+  } else {
+    for (const lock of locks) {
+      const reasonPart = lock.reason ? ` - ${lock.reason}` : '';
+      console.log(`  ${lock.resource}  owner=${formatSender(lock)}  expires in ${formatRemaining(lock.expiresAt)}${reasonPart}`);
+    }
+  }
+
+  if (recentMessages.length > 0) {
+    console.log(`\nRecent board messages (last ${recentMessages.length}):`);
+    for (const msg of recentMessages) {
+      const topicPart = msg.topic ? `[${msg.topic}] ` : '';
+      console.log(`  ${formatAge(msg.ts)}  ${formatSender(msg)}: ${topicPart}${msg.text}`);
+    }
+  }
+}
+
+function handleSetStatus(args) {
+  if (IS_HOST) {
+    usageError('"set-status" is only for container sessions. Use "devcon coord post" to post from the host.');
+  }
+  const text = args.join(' ').trim();
+  if (!text) {
+    usageError('Usage: devcon-coord set-status <message>');
+  }
+  const sanitized = text.replace(/[\r\n]+/g, ' ').slice(0, MAX_STATUS_CHARS);
+  validateIdentifier(SELF_SESSION_ID, 'session ID');
+  withDirMutex(STATUS_DIR, () => {
+    atomicWriteJson(path.join(STATUS_DIR, `${SELF_SESSION_ID}.json`), {
+      sessionId: SELF_SESSION_ID,
+      status: sanitized,
+      updatedAt: new Date().toISOString(),
+    });
+  });
+  console.log(`Status updated for session ${SELF_SESSION_ID}.`);
+}
+
+function handleClearStatus() {
+  if (IS_HOST) {
+    usageError('"clear-status" is only for container sessions.');
+  }
+  validateIdentifier(SELF_SESSION_ID, 'session ID');
+  withDirMutex(STATUS_DIR, () => {
+    try { fs.rmSync(path.join(STATUS_DIR, `${SELF_SESSION_ID}.json`), { force: true }); } catch {}
+  });
+  console.log(`Status cleared for session ${SELF_SESSION_ID}.`);
+}
+
+function handlePost(args) {
+  let topic = '';
+  const textParts = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--topic') {
+      const next = args[i + 1];
+      if (!next) usageError('--topic requires a value.');
+      topic = next;
+      i += 1;
+    } else if (arg.startsWith('--topic=')) {
+      topic = arg.slice('--topic='.length);
+    } else {
+      textParts.push(arg);
+    }
+  }
+  if (topic) {
+    validateIdentifier(topic, 'topic');
+  }
+  let text = textParts.join(' ').trim();
+  if (!text && !process.stdin.isTTY) {
+    text = fs.readFileSync(0, 'utf8').trim();
+  }
+  if (!text) {
+    usageError('Usage: devcon-coord post [--topic TOPIC] <message>');
+  }
+  const sanitized = text.replace(/\r\n/g, '\n').replace(/\n+/g, ' ').slice(0, MAX_MESSAGE_CHARS);
+  const record = {
+    id: crypto.randomBytes(4).toString('hex'),
+    ts: new Date().toISOString(),
+    sessionId: SELF_SESSION_ID,
+    tool: SELF_TOOL,
+    workspace: SELF_WORKSPACE || undefined,
+    label: SELF_LABEL || undefined,
+    topic: topic || undefined,
+    text: sanitized,
+  };
+  withDirMutex(BOARD_DIR, () => {
+    const existing = fs.existsSync(BOARD_FILE)
+      ? fs.readFileSync(BOARD_FILE, 'utf8').split('\n').filter(Boolean)
+      : [];
+    existing.push(JSON.stringify(record));
+    const trimmed = existing.slice(-MAX_BOARD_MESSAGES);
+    const tmp = path.join(BOARD_DIR, `.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+    fs.writeFileSync(tmp, `${trimmed.join('\n')}\n`, 'utf8');
+    fs.renameSync(tmp, BOARD_FILE);
+  });
+  console.log(`Posted message ${record.id} to group "${COORD_GROUP}".`);
+}
+
+function handleMessages(args) {
+  let limit = 20;
+  let sinceMs;
+  let topic;
+  let asJson = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--json') {
+      asJson = true;
+    } else if (arg === '--limit') {
+      const next = args[i + 1];
+      if (!next) usageError('--limit requires a positive integer.');
+      limit = Number.parseInt(next, 10);
+      i += 1;
+    } else if (arg.startsWith('--limit=')) {
+      limit = Number.parseInt(arg.slice('--limit='.length), 10);
+    } else if (arg === '--since') {
+      const next = args[i + 1];
+      if (!next) usageError('--since requires a duration such as 30m or 2h.');
+      sinceMs = parseDurationMs(next);
+      i += 1;
+    } else if (arg.startsWith('--since=')) {
+      sinceMs = parseDurationMs(arg.slice('--since='.length));
+    } else if (arg === '--topic') {
+      const next = args[i + 1];
+      if (!next) usageError('--topic requires a topic name.');
+      topic = next;
+      i += 1;
+    } else if (arg.startsWith('--topic=')) {
+      topic = arg.slice('--topic='.length);
+    } else {
+      usageError(`Unknown messages flag "${arg}".`);
+    }
+  }
+  if (!Number.isFinite(limit) || limit <= 0) {
+    usageError('--limit must be a positive integer.');
+  }
+  const messages = readBoardMessages({ limit, sinceMs, topic });
+  if (asJson) {
+    console.log(JSON.stringify({ group: COORD_GROUP, messages }, null, 2));
+    return;
+  }
+  if (messages.length === 0) {
+    console.log(`No board messages in group "${COORD_GROUP}".`);
+    return;
+  }
+  for (const msg of messages) {
+    const topicPart = msg.topic ? `[${msg.topic}] ` : '';
+    console.log(`${msg.ts} (${formatAge(msg.ts)})  ${formatSender(msg)}: ${topicPart}${msg.text}`);
+  }
+}
+
+function handleLock(args) {
+  let resource = '';
+  let ttlMs = DEFAULT_LOCK_TTL_MS;
+  let reason = '';
+  let asJson = false;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--json') {
+      asJson = true;
+    } else if (arg === '--ttl') {
+      const next = args[i + 1];
+      if (!next) usageError('--ttl requires a duration such as 30m or 2h.');
+      ttlMs = parseDurationMs(next);
+      i += 1;
+    } else if (arg.startsWith('--ttl=')) {
+      ttlMs = parseDurationMs(arg.slice('--ttl='.length));
+    } else if (arg === '--reason') {
+      const next = args[i + 1];
+      if (!next) usageError('--reason requires text.');
+      reason = next;
+      i += 1;
+    } else if (arg.startsWith('--reason=')) {
+      reason = arg.slice('--reason='.length);
+    } else if (arg.startsWith('-')) {
+      usageError(`Unknown lock flag "${arg}".`);
+    } else if (!resource) {
+      resource = arg;
+    } else {
+      reason = reason ? `${reason} ${arg}` : arg;
+    }
+  }
+  if (!resource) {
+    usageError('Usage: devcon-coord lock <resource> [--ttl 30m] [--reason TEXT]');
+  }
+  validateIdentifier(resource, 'resource name');
+  if (ttlMs > MAX_LOCK_TTL_MS) {
+    usageError('Lock TTL cannot exceed 24h.');
+  }
+
+  const sessions = readSessions();
+  const activeIds = new Set(sessions.map((s) => s.sessionId));
+  const lockPath = path.join(LOCKS_DIR, `${resource}.json`);
+  const sanitizedReason = reason.trim().replace(/[\r\n]+/g, ' ').slice(0, MAX_STATUS_CHARS);
+
+  const outcome = withDirMutex(LOCKS_DIR, () => {
+    const existing = safeReadJson(lockPath);
+    if (isLockActive(existing, activeIds) && existing.ownerSessionId !== SELF_SESSION_ID) {
+      return { acquired: false, holder: existing };
+    }
+    const now = Date.now();
+    const record = {
+      resource,
+      ownerSessionId: SELF_SESSION_ID,
+      tool: SELF_TOOL,
+      workspace: SELF_WORKSPACE || undefined,
+      label: SELF_LABEL || undefined,
+      reason: sanitizedReason || (existing && existing.ownerSessionId === SELF_SESSION_ID ? existing.reason : undefined),
+      acquiredAt: new Date(now).toISOString(),
+      expiresAt: new Date(now + ttlMs).toISOString(),
+    };
+    atomicWriteJson(lockPath, record);
+    return { acquired: true, renewed: Boolean(existing && existing.ownerSessionId === SELF_SESSION_ID), lock: record };
+  });
+
+  if (!outcome.acquired) {
+    if (asJson) {
+      console.log(JSON.stringify(outcome, null, 2));
+    } else {
+      const holder = outcome.holder;
+      const reasonPart = holder.reason ? ` (${holder.reason})` : '';
+      console.error(`Lock "${resource}" is currently held by ${formatSender(holder)}${reasonPart}; expires in ${formatRemaining(holder.expiresAt)}.`);
+    }
+    process.exit(1);
+  }
+
+  if (asJson) {
+    console.log(JSON.stringify(outcome, null, 2));
+    return;
+  }
+  const verb = outcome.renewed ? 'Renewed' : 'Acquired';
+  console.log(`${verb} lock "${resource}" (expires in ${formatRemaining(outcome.lock.expiresAt)}).`);
+}
+
+function handleUnlock(args) {
+  let resource = '';
+  let force = false;
+  for (const arg of args) {
+    if (arg === '--force') {
+      force = true;
+    } else if (arg.startsWith('-')) {
+      usageError(`Unknown unlock flag "${arg}".`);
+    } else if (!resource) {
+      resource = arg;
+    } else {
+      usageError(`Unexpected argument "${arg}". Usage: devcon-coord unlock <resource> [--force]`);
+    }
+  }
+  if (!resource) {
+    usageError('Usage: devcon-coord unlock <resource> [--force]');
+  }
+  validateIdentifier(resource, 'resource name');
+
+  const sessions = readSessions();
+  const activeIds = new Set(sessions.map((s) => s.sessionId));
+  const lockPath = path.join(LOCKS_DIR, `${resource}.json`);
+
+  const outcome = withDirMutex(LOCKS_DIR, () => {
+    const existing = safeReadJson(lockPath);
+    if (!existing) {
+      return { existed: false, released: true };
+    }
+    if (
+      isLockActive(existing, activeIds)
+      && existing.ownerSessionId !== SELF_SESSION_ID
+      && !force
+      && !IS_HOST
+    ) {
+      return { existed: true, released: false, holder: existing };
+    }
+    try { fs.rmSync(lockPath, { force: true }); } catch {}
+    return { existed: true, released: true };
+  });
+
+  if (!outcome.released) {
+    console.error(`Lock "${resource}" is held by ${formatSender(outcome.holder)}. Re-run with --force to override.`);
+    process.exit(1);
+  }
+  if (!outcome.existed) {
+    console.log(`Lock "${resource}" was not held.`);
+    return;
+  }
+  console.log(`Released lock "${resource}".`);
+}
+
+function handleLocks(args) {
+  const asJson = args.includes('--json');
+  const sessions = readSessions();
+  const activeIds = new Set(sessions.map((s) => s.sessionId));
+  const locks = fs.existsSync(LOCKS_DIR)
+    ? withDirMutex(LOCKS_DIR, () => readActiveLocks(activeIds, true))
+    : [];
+  if (asJson) {
+    console.log(JSON.stringify({ group: COORD_GROUP, locks }, null, 2));
+    return;
+  }
+  if (locks.length === 0) {
+    console.log(`No active resource locks in group "${COORD_GROUP}".`);
+    return;
+  }
+  for (const lock of locks) {
+    const reasonPart = lock.reason ? ` - ${lock.reason}` : '';
+    console.log(`${lock.resource}  owner=${formatSender(lock)}  expires in ${formatRemaining(lock.expiresAt)}${reasonPart}`);
+  }
+}
+
+function printHelp() {
+  console.log(`Usage:
+  devcon-coord status [--json]
+  devcon-coord set-status <message>
+  devcon-coord clear-status
+  devcon-coord post [--topic TOPIC] <message>
+  devcon-coord messages [--since 30m] [--limit 20] [--topic TOPIC] [--json]
+  devcon-coord lock <resource> [--ttl 30m] [--reason TEXT] [--json]
+  devcon-coord unlock <resource> [--force]
+  devcon-coord locks [--json]
+
+Cooperative peer coordination for Devcon containers in group "${COORD_GROUP}".`);
+}
+
+function main() {
+  const [command = 'status', ...rest] = process.argv.slice(2);
+  switch (command) {
+    case 'status':
+    case 'peers':
+      handleStatus(rest);
+      break;
+    case 'set-status':
+      handleSetStatus(rest);
+      break;
+    case 'clear-status':
+      handleClearStatus();
+      break;
+    case 'post':
+      handlePost(rest);
+      break;
+    case 'messages':
+    case 'board':
+      handleMessages(rest);
+      break;
+    case 'lock':
+      handleLock(rest);
+      break;
+    case 'unlock':
+      handleUnlock(rest);
+      break;
+    case 'locks':
+      handleLocks(rest);
+      break;
+    case '_cleanup-session':
+      if (!rest[0]) usageError('Missing session ID.');
+      cleanupSessionFiles(rest[0]);
+      break;
+    case '_set-host-pid':
+      if (!rest[0] || !rest[1]) usageError('Missing session ID or PID.');
+      updateHostPid(rest[0], rest[1]);
+      break;
+    case 'help':
+    case '-h':
+    case '--help':
+      printHelp();
+      break;
+    default:
+      usageError(`Unknown devcon-coord command "${command}". Run "devcon-coord help".`);
+  }
+}
+
+main();
