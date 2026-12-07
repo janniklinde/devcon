@@ -44,6 +44,14 @@ interface CliOptions {
   dryRun: boolean;
   imageOverride?: string;
   mountPaths: string[];
+  publish: string[];
+  passEnv: string[];
+  memory?: string;
+  cpus?: string;
+  sshAgent: boolean;
+  noProjectConfig: boolean;
+  // Canonical names of the devcon flags given explicitly (not env-var defaults).
+  providedFlags: Set<string>;
   shareHome: boolean;
   strictSandbox: boolean;
   helpRequested: boolean;
@@ -78,6 +86,7 @@ interface AutoBuildConfig {
 interface ExtraMount {
   hostPath: string;
   mountName: string;
+  readOnly: boolean;
 }
 
 interface EnvironmentRecord {
@@ -480,7 +489,15 @@ function validateExtraMountName(mountName: string): void {
   }
 }
 
-function resolveExtraMountSpec(input: string, cwd: string, homeDir: string): ExtraMount {
+function resolveExtraMountSpec(rawInput: string, cwd: string, homeDir: string): ExtraMount {
+  // A trailing :ro / :rw selects the access mode; it is never part of a path.
+  const modeMatch = /:(ro|rw)$/.exec(rawInput);
+  const readOnly = modeMatch?.[1] === 'ro';
+  const input = modeMatch ? rawInput.substring(0, modeMatch.index) : rawInput;
+  return { ...resolveExtraMountPathAndName(input, cwd, homeDir), readOnly };
+}
+
+function resolveExtraMountPathAndName(input: string, cwd: string, homeDir: string): Omit<ExtraMount, 'readOnly'> {
   // Preserve support for literal directory names containing a colon. When the
   // complete input is not a directory, the final colon separates PATH:NAME.
   const literalHostPath = resolveExtraMountInput(input, cwd, homeDir);
@@ -518,8 +535,8 @@ function resolveExtraMounts(mountInputs: string[], cwd: string): ExtraMount[] {
   const resolved: ExtraMount[] = [];
 
   for (const input of mountInputs) {
-    const { hostPath, mountName } = resolveExtraMountSpec(input, cwd, homeDir);
-    const mountKey = `${hostPath}\0${mountName}`;
+    const { hostPath, mountName, readOnly } = resolveExtraMountSpec(input, cwd, homeDir);
+    const mountKey = `${hostPath}\0${mountName}\0${readOnly}`;
     if (unique.has(mountKey)) {
       continue;
     }
@@ -536,17 +553,11 @@ function resolveExtraMounts(mountInputs: string[], cwd: string): ExtraMount[] {
     resolved.push({
       hostPath,
       mountName,
+      readOnly,
     });
   }
 
   return resolved;
-}
-
-function assertNoExtraMounts(mountInputs: string[], commandName: string): void {
-  if (mountInputs.length === 0) {
-    return;
-  }
-  throw new Error(`The --mount flag cannot be used with "devcon ${commandName}".`);
 }
 
 function loadCustomTools(): ToolMap {
@@ -1382,42 +1393,206 @@ function handleCoordCommand(args: string[], defaultGroup: string): void {
   }
 }
 
+interface FlagSpec {
+  // The first name is canonical; it is what subcommand validation and project
+  // config overrides refer to.
+  names: string[];
+  // 'required': `--flag VALUE` or `--flag=VALUE`. 'optional': `--flag` or `--flag=VALUE` only.
+  value?: 'required' | 'optional';
+  example?: string;
+  // Flags sharing a group override each other when the CLI is layered on top of
+  // .devcon.json. Repeatable flags accumulate instead.
+  group?: string;
+  repeatable?: boolean;
+  apply: (options: CliOptions, value: string | undefined) => void;
+}
+
+const FLAG_SPECS: FlagSpec[] = [
+  { names: ['--help', '-h', '--list'], apply: (o) => { o.helpRequested = true; } },
+  { names: ['--dry-run'], apply: (o) => { o.dryRun = true; } },
+  { names: ['--strict'], apply: (o) => { o.strictSandbox = true; } },
+  { names: ['--no-project-config'], apply: (o) => { o.noProjectConfig = true; } },
+  { names: ['--web'], apply: (o) => { o.webMode = true; } },
+  { names: ['--web-no-server'], apply: (o) => { o.webMode = true; o.webNoServer = true; } },
+  { names: ['--web-host'], value: 'required', example: '--web-host 0.0.0.0', apply: (o, v) => { o.webMode = true; o.webHost = v; } },
+  {
+    names: ['--web-port'], value: 'required', example: '--web-port 7682',
+    apply: (o, v) => { o.webMode = true; o.webPort = parsePortNumber(v!, '--web-port'); },
+  },
+  { names: ['--web-password'], value: 'required', example: '--web-password SECRET', apply: (o, v) => { o.webMode = true; o.webPassword = v; } },
+  { names: ['--web-session'], value: 'required', example: '--web-session devcon-web', apply: (o, v) => { o.webMode = true; o.webSessionName = v; } },
+  { names: ['--mount'], value: 'required', repeatable: true, example: '--mount ../shared[:NAME][:ro]', apply: (o, v) => { o.mountPaths.push(v!); } },
+  { names: ['--publish'], value: 'required', repeatable: true, example: '--publish 3000 or --publish 8080:80', apply: (o, v) => { o.publish.push(validatePublishSpec(v!)); } },
+  { names: ['--pass-env'], value: 'required', repeatable: true, example: '--pass-env OPENAI_API_KEY', apply: (o, v) => { o.passEnv.push(...parsePassEnv(v!)); } },
+  { names: ['--memory'], value: 'required', example: '--memory 16g', apply: (o, v) => { o.memory = validateMemoryLimit(v!); } },
+  { names: ['--cpus'], value: 'required', example: '--cpus 4', apply: (o, v) => { o.cpus = validateCpuLimit(v!); } },
+  { names: ['--ssh-agent'], group: 'ssh-agent', apply: (o) => { o.sshAgent = true; } },
+  { names: ['--no-ssh-agent'], group: 'ssh-agent', apply: (o) => { o.sshAgent = false; } },
+  { names: ['--home'], group: 'home', apply: (o) => { o.shareHome = true; } },
+  { names: ['--no-home'], group: 'home', apply: (o) => { o.shareHome = false; } },
+  { names: ['--with-git'], group: 'git', apply: (o) => { o.allowGit = true; } },
+  { names: ['--local-git'], group: 'git', apply: (o) => { o.localGit = true; } },
+  { names: ['--no-git'], group: 'git', apply: (o) => { o.hideGit = true; } },
+  { names: ['--temp-git'], group: 'git', apply: (o) => { o.tempGit = true; } },
+  { names: ['--export-patch'], value: 'optional', apply: (o, v) => { o.exportPatchPath = v ?? ''; } },
+  { names: ['--network-host', '-network-host'], apply: (o) => { o.networkHost = true; } },
+  { names: ['--ipv4', '-ipv4'], apply: (o) => { o.forceIpv4 = true; } },
+  {
+    names: ['--gpu'], value: 'optional', group: 'gpu',
+    apply: (o, v) => {
+      if (v !== undefined && v !== 'nvidia') {
+        throw new Error(`Unsupported GPU provider "${v || '(empty)'}". Devcon currently supports only --gpu or --gpu=nvidia.`);
+      }
+      o.gpu = true;
+    },
+  },
+  { names: ['--no-gpu'], group: 'gpu', apply: (o) => { o.gpu = false; } },
+  { names: ['--cgroup'], group: 'cgroup', apply: (o) => { o.cgroup = true; } },
+  { names: ['--no-cgroup'], group: 'cgroup', apply: (o) => { o.cgroup = false; } },
+  {
+    names: ['--coord'], value: 'optional', group: 'coord',
+    apply: (o, v) => {
+      if (v === '') {
+        throw new Error('--coord=GROUP requires a non-empty group name.');
+      }
+      if (v !== undefined) {
+        validateCoordGroupName(v);
+      }
+      o.coordGroup = v ?? COORD_DEFAULT_GROUP;
+      o.coordFlagProvided = true;
+    },
+  },
+  { names: ['--no-coord'], group: 'coord', apply: (o) => { o.coordGroup = undefined; o.coordFlagProvided = true; } },
+  { names: ['--label'], value: 'required', example: '--label ooc-bench', apply: (o, v) => { o.label = validateSessionLabel(v!); } },
+  { names: ['--env'], value: 'required', group: 'env', example: '--env NAME', apply: (o, v) => { o.environmentName = v; } },
+  { names: ['--no-env'], group: 'env', apply: (o) => { o.disableEnvironment = true; } },
+  { names: ['--image'], value: 'required', example: '--image alpine:latest', apply: (o, v) => { o.imageOverride = v; } },
+];
+
+const FLAG_SPEC_BY_NAME = new Map<string, FlagSpec>(
+  FLAG_SPECS.flatMap((spec) => spec.names.map((name) => [name, spec] as [string, FlagSpec])),
+);
+
+function flagGroup(spec: FlagSpec): string {
+  return spec.group ?? spec.names[0];
+}
+
+// Flags each management subcommand accepts. Everything else is a container
+// runtime flag that would be silently ignored, so it is rejected instead.
+const SUBCOMMAND_ALLOWED_FLAGS: Record<string, string[]> = {
+  upgrade: ['--dry-run', '--network-host'],
+  update: ['--dry-run', '--network-host'],
+  rebuild: ['--dry-run', '--network-host'],
+  env: ['--dry-run'],
+  coord: ['--dry-run', '--coord'],
+  sensitive: ['--dry-run'],
+  'skip-scan': ['--dry-run'],
+  webhub: ['--dry-run'],
+};
+
+function parsePortNumber(raw: string, flag: string): number {
+  const parsed = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isInteger(parsed) || parsed <= 0 || parsed > 65535) {
+    throw new Error(`${flag} must be a port number between 1 and 65535, got "${raw}".`);
+  }
+  return parsed;
+}
+
+function validatePublishSpec(raw: string): string {
+  // PORT | HOST_PORT:CONTAINER_PORT | IP:HOST_PORT:CONTAINER_PORT, ranges allowed, optional /tcp|/udp.
+  const match = /^(?:(\[[0-9a-fA-F:]+\]|[0-9.]+):)?(\d+(?:-\d+)?)(?::(\d+(?:-\d+)?))?(\/(?:tcp|udp))?$/.exec(raw);
+  if (!match) {
+    throw new Error(`Invalid --publish value "${raw}". Use PORT, HOST_PORT:CONTAINER_PORT or IP:HOST_PORT:CONTAINER_PORT (optionally /udp).`);
+  }
+  const [, ip, hostPorts, containerPorts, protocol = ''] = match;
+  for (const port of [...hostPorts.split('-'), ...(containerPorts ?? '').split('-').filter(Boolean)]) {
+    parsePortNumber(port, '--publish');
+  }
+  if (ip && !containerPorts) {
+    throw new Error(`Invalid --publish value "${raw}". With an IP, use IP:HOST_PORT:CONTAINER_PORT.`);
+  }
+  // Publish on loopback unless an address is given explicitly; Docker's default
+  // (all interfaces) would expose dev servers to the whole network.
+  return `${ip ?? '127.0.0.1'}:${hostPorts}:${containerPorts ?? hostPorts}${protocol}`;
+}
+
+function parsePassEnv(raw: string): string[] {
+  const names = raw.split(',').map((name) => name.trim()).filter(Boolean);
+  if (names.length === 0) {
+    throw new Error('--pass-env requires a variable name, e.g. --pass-env OPENAI_API_KEY');
+  }
+  for (const name of names) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new Error(`Invalid --pass-env variable name "${name}".`);
+    }
+  }
+  return names;
+}
+
+function validateMemoryLimit(raw: string): string {
+  if (!/^\d+(\.\d+)?[bkmg]?$/i.test(raw)) {
+    throw new Error(`Invalid --memory value "${raw}". Use a size such as 512m or 16g.`);
+  }
+  return raw.toLowerCase();
+}
+
+function validateCpuLimit(raw: string): string {
+  const parsed = Number(raw);
+  if (!/^\d+(\.\d+)?$/.test(raw) || !(parsed > 0)) {
+    throw new Error(`Invalid --cpus value "${raw}". Use a positive number such as 4 or 1.5.`);
+  }
+  return raw;
+}
+
+function defaultCliOptions(): CliOptions {
+  return {
+    toolName: undefined,
+    toolArgs: [],
+    dryRun: false,
+    imageOverride: undefined,
+    mountPaths: [],
+    publish: [],
+    passEnv: [],
+    memory: undefined,
+    cpus: undefined,
+    sshAgent: false,
+    noProjectConfig: false,
+    shareHome: SHARE_HOME_DEFAULT,
+    strictSandbox: false,
+    helpRequested: false,
+    allowGit: false,
+    localGit: false,
+    hideGit: false,
+    tempGit: false,
+    exportPatchPath: undefined,
+    forceIpv4: false,
+    networkHost: false,
+    gpu: false,
+    cgroup: CGROUP_DEFAULT,
+    coordGroup: COORD_GROUP_DEFAULT,
+    coordFlagProvided: false,
+    label: undefined,
+    environmentName: undefined,
+    disableEnvironment: false,
+    webMode: false,
+    webHost: undefined,
+    webPort: undefined,
+    webPassword: undefined,
+    webSessionName: undefined,
+    webNoServer: false,
+    providedFlags: new Set<string>(),
+  };
+}
+
 function parseArgs(argv: string[]): CliOptions {
-  const toolArgs: string[] = [];
-  const mountPaths: string[] = [];
-  let toolName: string | undefined;
-  let dryRun = false;
-  let imageOverride: string | undefined;
-  let shareHome = SHARE_HOME_DEFAULT;
-  let strictSandbox = false;
-  let allowGit = false;
-  let localGit = false;
-  let hideGit = false;
-  let tempGit = false;
-  let exportPatchPath: string | undefined;
-  let forceIpv4 = false;
-  let networkHost = false;
-  let gpu = false;
-  let cgroup = CGROUP_DEFAULT;
-  let coordGroup = COORD_GROUP_DEFAULT;
-  let coordFlagProvided = false;
-  let label: string | undefined;
-  let environmentName: string | undefined;
-  let disableEnvironment = false;
-  let webMode = false;
-  let webHost: string | undefined;
-  let webPort: number | undefined;
-  let webPassword: string | undefined;
-  let webSessionName: string | undefined;
-  let webNoServer = false;
+  const options = defaultCliOptions();
   let forward = false;
-  let helpRequested = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
 
     if (forward) {
-      toolArgs.push(arg);
+      options.toolArgs.push(arg);
       continue;
     }
 
@@ -1426,321 +1601,250 @@ function parseArgs(argv: string[]): CliOptions {
       continue;
     }
 
-    if (arg === '--help' || arg === '-h' || arg === '--list') {
-      helpRequested = true;
-      continue;
-    }
-
-    if (arg === '--dry-run') {
-      dryRun = true;
-      continue;
-    }
-
-    if (arg === '--strict') {
-      strictSandbox = true;
-      continue;
-    }
-
-    if (arg === '--web') {
-      webMode = true;
-      continue;
-    }
-
-    if (arg === '--web-no-server') {
-      webMode = true;
-      webNoServer = true;
-      continue;
-    }
-
-    if (arg.startsWith('--web-host=')) {
-      webHost = arg.substring('--web-host='.length);
-      webMode = true;
-      continue;
-    }
-
-    if (arg === '--web-host') {
-      const next = argv[i + 1];
-      if (!next) {
-        throw new Error('--web-host flag requires an argument, e.g. --web-host 0.0.0.0');
-      }
-      webHost = next;
-      webMode = true;
-      i += 1;
-      continue;
-    }
-
-    if (arg.startsWith('--web-port=')) {
-      const value = arg.substring('--web-port='.length);
-      const parsed = Number.parseInt(value, 10);
-      if (!Number.isFinite(parsed) || parsed <= 0) {
-        throw new Error('--web-port must be a positive integer, e.g. --web-port 7682');
-      }
-      webPort = parsed;
-      webMode = true;
-      continue;
-    }
-
-    if (arg === '--web-port') {
-      const next = argv[i + 1];
-      if (!next) {
-        throw new Error('--web-port flag requires an argument, e.g. --web-port 7682');
-      }
-      const parsed = Number.parseInt(next, 10);
-      if (!Number.isFinite(parsed) || parsed <= 0) {
-        throw new Error('--web-port must be a positive integer, e.g. --web-port 7682');
-      }
-      webPort = parsed;
-      webMode = true;
-      i += 1;
-      continue;
-    }
-
-    if (arg.startsWith('--web-password=')) {
-      webPassword = arg.substring('--web-password='.length);
-      webMode = true;
-      continue;
-    }
-
-    if (arg === '--web-password') {
-      const next = argv[i + 1];
-      if (!next) {
-        throw new Error('--web-password flag requires an argument.');
-      }
-      webPassword = next;
-      webMode = true;
-      i += 1;
-      continue;
-    }
-
-    if (arg.startsWith('--web-session=')) {
-      webSessionName = arg.substring('--web-session='.length);
-      webMode = true;
-      continue;
-    }
-
-    if (arg === '--web-session') {
-      const next = argv[i + 1];
-      if (!next) {
-        throw new Error('--web-session flag requires an argument, e.g. --web-session devcon-web');
-      }
-      webSessionName = next;
-      webMode = true;
-      i += 1;
-      continue;
-    }
-
-    if (arg.startsWith('--mount=')) {
-      const value = arg.substring('--mount='.length);
-      if (!value) {
-        throw new Error('--mount flag requires a directory path, e.g. --mount ../shared');
-      }
-      mountPaths.push(value);
-      continue;
-    }
-
-    if (arg === '--mount') {
-      const next = argv[i + 1];
-      if (!next) {
-        throw new Error('--mount flag requires a directory path, e.g. --mount ../shared');
-      }
-      mountPaths.push(next);
-      i += 1;
-      continue;
-    }
-
-    if (arg === '--no-home') {
-      shareHome = false;
-      continue;
-    }
-
-    if (arg === '--home') {
-      shareHome = true;
-      continue;
-    }
-
-    if (arg === '--with-git') {
-      allowGit = true;
-      continue;
-    }
-
-    if (arg === '--local-git') {
-      localGit = true;
-      continue;
-    }
-
-    if (arg === '--no-git') {
-      hideGit = true;
-      continue;
-    }
-
-    if (arg === '--temp-git') {
-      tempGit = true;
-      continue;
-    }
-
-    if (arg === '--network-host' || arg === '-network-host') {
-      networkHost = true;
-      continue;
-    }
-
-    if (arg === '--gpu' || arg === '--gpu=nvidia') {
-      gpu = true;
-      continue;
-    }
-
-    if (arg.startsWith('--gpu=')) {
-      const provider = arg.substring('--gpu='.length);
-      throw new Error(`Unsupported GPU provider "${provider || '(empty)'}". Devcon currently supports only --gpu or --gpu=nvidia.`);
-    }
-
-    if (arg === '--no-gpu') {
-      gpu = false;
-      continue;
-    }
-
-    if (arg === '--cgroup') {
-      cgroup = true;
-      continue;
-    }
-
-    if (arg === '--no-cgroup') {
-      cgroup = false;
-      continue;
-    }
-
-    if (arg === '--coord') {
-      coordGroup = COORD_DEFAULT_GROUP;
-      coordFlagProvided = true;
-      continue;
-    }
-
-    if (arg.startsWith('--coord=')) {
-      const group = arg.substring('--coord='.length);
-      if (!group) {
-        throw new Error('--coord=GROUP requires a non-empty group name.');
-      }
-      validateCoordGroupName(group);
-      coordGroup = group;
-      coordFlagProvided = true;
-      continue;
-    }
-
-    if (arg === '--no-coord') {
-      coordGroup = undefined;
-      coordFlagProvided = true;
-      continue;
-    }
-
-    if (arg.startsWith('--label=')) {
-      label = validateSessionLabel(arg.substring('--label='.length));
-      continue;
-    }
-
-    if (arg === '--label') {
-      const next = argv[i + 1];
-      if (!next) {
-        throw new Error('--label flag requires a value, e.g. --label ooc-bench');
-      }
-      label = validateSessionLabel(next);
-      i += 1;
-      continue;
-    }
-
-    if (arg === '--ipv4' || arg === '-ipv4') {
-      forceIpv4 = true;
-      continue;
-    }
-
-    if (arg.startsWith('--env=')) {
-      environmentName = arg.substring('--env='.length);
-      if (!environmentName) {
-        throw new Error('--env requires an environment name.');
-      }
-      continue;
-    }
-
-    if (arg === '--env') {
-      const next = argv[i + 1];
-      if (!next) {
-        throw new Error('--env requires an environment name.');
-      }
-      environmentName = next;
-      i += 1;
-      continue;
-    }
-
-    if (arg === '--no-env') {
-      disableEnvironment = true;
-      continue;
-    }
-
-    if (arg === '--export-patch') {
-      exportPatchPath = '';
-      continue;
-    }
-
-    if (arg.startsWith('--export-patch=')) {
-      exportPatchPath = arg.substring('--export-patch='.length);
-      continue;
-    }
-
-    if (arg.startsWith('--image=')) {
-      imageOverride = arg.substring('--image='.length);
-      continue;
-    }
-
-    if (arg === '--image') {
-      const next = argv[i + 1];
-      if (!next) {
-        throw new Error('--image flag requires an argument, e.g. --image alpine:latest');
-      }
-      imageOverride = next;
-      i += 1;
-      continue;
-    }
-
     if (arg.startsWith('-') && arg !== '-') {
-      toolArgs.push(arg);
+      const equalsIndex = arg.indexOf('=');
+      const name = equalsIndex === -1 ? arg : arg.substring(0, equalsIndex);
+      const inlineValue = equalsIndex === -1 ? undefined : arg.substring(equalsIndex + 1);
+      const spec = FLAG_SPEC_BY_NAME.get(name);
+      if (!spec) {
+        // Unknown flags belong to the tool.
+        options.toolArgs.push(arg);
+        continue;
+      }
+
+      let value = inlineValue;
+      if (spec.value === undefined && inlineValue !== undefined) {
+        throw new Error(`${name} does not take a value.`);
+      }
+      if (spec.value === 'required' && value === undefined) {
+        value = argv[i + 1];
+        i += 1;
+      }
+      if (spec.value === 'required' && !value) {
+        throw new Error(`${name} requires a value, e.g. ${spec.example ?? `${name} VALUE`}`);
+      }
+      spec.apply(options, value);
+      options.providedFlags.add(spec.names[0]);
       continue;
     }
 
-    if (!toolName) {
-      toolName = arg;
+    if (!options.toolName) {
+      options.toolName = arg;
       continue;
     }
-    toolArgs.push(arg);
+    options.toolArgs.push(arg);
   }
 
-  return {
-    toolName,
-    toolArgs,
-    dryRun,
-    imageOverride,
-    mountPaths,
-    shareHome,
-    strictSandbox,
-    helpRequested,
-    allowGit,
-    localGit,
-    hideGit,
-    tempGit,
-    exportPatchPath,
-    forceIpv4,
-    networkHost,
-    gpu,
-    cgroup,
-    coordGroup,
-    coordFlagProvided,
-    label,
-    environmentName,
-    disableEnvironment,
-    webMode,
-    webHost,
-    webPort,
-    webPassword,
-    webSessionName,
-    webNoServer,
+  return options;
+}
+
+function assertSubcommandFlags(options: CliOptions, subcommand: string): void {
+  const allowed = new Set(SUBCOMMAND_ALLOWED_FLAGS[subcommand] ?? []);
+  const rejected = [...options.providedFlags].filter((flag) => !allowed.has(flag));
+  if (rejected.length > 0) {
+    throw new Error(`${rejected.join(', ')} cannot be used with "devcon ${subcommand}".`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Project config (.devcon.json): per-repository launch defaults, expressed as
+// devcon flags so they share the CLI's validation. CLI flags win.
+
+interface ProjectConfigSource {
+  path: string;
+  hash: string;
+  args: string[];
+}
+
+const PROJECT_CONFIG_FILENAME = '.devcon.json';
+const TRUSTED_PROJECT_CONFIGS_PATH = path.join(os.homedir(), '.config', 'devcon', 'trusted-project-configs.json');
+
+type ProjectConfigKey = (value: unknown, key: string, configDir: string) => string[];
+
+function configBoolean(on: string, off?: string): ProjectConfigKey {
+  return (value, key) => {
+    if (typeof value !== 'boolean') {
+      throw new Error(`"${key}" must be true or false.`);
+    }
+    if (value) {
+      return [on];
+    }
+    return off ? [off] : [];
   };
+}
+
+function configString(flag: string): ProjectConfigKey {
+  return (value, key) => {
+    if (typeof value !== 'string' && typeof value !== 'number') {
+      throw new Error(`"${key}" must be a string.`);
+    }
+    return [`${flag}=${value}`];
+  };
+}
+
+function configList(flag: string): ProjectConfigKey {
+  return (value, key) => {
+    const entries = Array.isArray(value) ? value : [value];
+    if (entries.some((entry) => typeof entry !== 'string' && typeof entry !== 'number')) {
+      throw new Error(`"${key}" must be a string or a list of strings.`);
+    }
+    return entries.map((entry) => `${flag}=${entry}`);
+  };
+}
+
+const PROJECT_CONFIG_KEYS: Record<string, ProjectConfigKey> = {
+  image: configString('--image'),
+  env: (value, key, configDir) => (value === false ? ['--no-env'] : configString('--env')(value, key, configDir)),
+  home: configBoolean('--home', '--no-home'),
+  strict: configBoolean('--strict'),
+  git: (value) => {
+    const flags: Record<string, string> = { with: '--with-git', local: '--local-git', none: '--no-git', temp: '--temp-git' };
+    if (typeof value !== 'string' || !flags[value]) {
+      throw new Error('"git" must be one of "with", "local", "none" or "temp".');
+    }
+    return [flags[value]];
+  },
+  // Relative mount paths are relative to the config file, not to the launch directory.
+  mounts: (value, key, configDir) => configList('--mount')(value, key, configDir).map((arg) => {
+    const spec = arg.substring('--mount='.length);
+    return spec.startsWith('~') || path.isAbsolute(spec) ? arg : `--mount=${path.resolve(configDir, spec)}`;
+  }),
+  publish: configList('--publish'),
+  passEnv: configList('--pass-env'),
+  memory: configString('--memory'),
+  cpus: configString('--cpus'),
+  sshAgent: configBoolean('--ssh-agent', '--no-ssh-agent'),
+  gpu: configBoolean('--gpu', '--no-gpu'),
+  cgroup: configBoolean('--cgroup', '--no-cgroup'),
+  networkHost: configBoolean('--network-host'),
+  ipv4: configBoolean('--ipv4'),
+  coord: (value, key) => {
+    if (value === true) {
+      return ['--coord'];
+    }
+    if (value === false) {
+      return ['--no-coord'];
+    }
+    if (typeof value !== 'string') {
+      throw new Error(`"${key}" must be true, false or a group name.`);
+    }
+    return [`--coord=${value}`];
+  },
+  label: configString('--label'),
+};
+
+function findProjectConfigPath(cwd: string): string | undefined {
+  const homeDir = path.resolve(os.homedir());
+  let current = path.resolve(cwd);
+  for (;;) {
+    const candidate = path.join(current, PROJECT_CONFIG_FILENAME);
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+    const parent = path.dirname(current);
+    if (current === homeDir || parent === current) {
+      return undefined;
+    }
+    current = parent;
+  }
+}
+
+function loadProjectConfig(cwd: string): ProjectConfigSource | undefined {
+  const configPath = findProjectConfigPath(cwd);
+  if (!configPath) {
+    return undefined;
+  }
+  const contents = readFileSync(configPath, 'utf8');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contents);
+  } catch (error) {
+    throw new Error(`Failed to parse ${configPath}: ${error instanceof Error ? error.message : error}`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`${configPath} must contain a JSON object.`);
+  }
+  const args: string[] = [];
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (key === '$schema' || key === 'comment') {
+      continue;
+    }
+    const toArgs = PROJECT_CONFIG_KEYS[key];
+    if (!toArgs) {
+      throw new Error(`${configPath}: unknown key "${key}". Supported keys: ${Object.keys(PROJECT_CONFIG_KEYS).join(', ')}.`);
+    }
+    try {
+      args.push(...toArgs(value, key, path.dirname(configPath)));
+    } catch (error) {
+      throw new Error(`${configPath}: ${error instanceof Error ? error.message : error}`);
+    }
+  }
+  return {
+    path: configPath,
+    hash: createHash('sha256').update(contents).digest('hex'),
+    args,
+  };
+}
+
+function loadTrustedProjectConfigs(): Record<string, string> {
+  try {
+    const parsed = JSON.parse(readFileSync(TRUSTED_PROJECT_CONFIGS_PATH, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, string> : {};
+  } catch {
+    return {};
+  }
+}
+
+function trustProjectConfig(source: ProjectConfigSource): void {
+  const trusted = loadTrustedProjectConfigs();
+  trusted[source.path] = source.hash;
+  mkdirSync(path.dirname(TRUSTED_PROJECT_CONFIGS_PATH), { recursive: true });
+  writeFileSync(TRUSTED_PROJECT_CONFIGS_PATH, `${JSON.stringify(trusted, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+}
+
+// Returns the config's flags with every flag the CLI overrides removed, so the
+// combined argv can be parsed in one pass with CLI precedence.
+function projectConfigArgsWithoutOverrides(configArgs: string[], cliOptions: CliOptions): string[] {
+  const cliGroups = new Set<string>();
+  for (const flag of cliOptions.providedFlags) {
+    const spec = FLAG_SPEC_BY_NAME.get(flag);
+    if (spec && !spec.repeatable) {
+      cliGroups.add(flagGroup(spec));
+    }
+  }
+  return configArgs.filter((arg) => {
+    const spec = FLAG_SPEC_BY_NAME.get(arg.split('=')[0]);
+    return !spec || !cliGroups.has(flagGroup(spec));
+  });
+}
+
+// A repository can ship .devcon.json, and its keys grant host resources (mounts,
+// SSH agent, env vars, ports). Each config version must be approved once.
+async function resolveProjectConfigArgs(cwd: string, cliOptions: CliOptions): Promise<string[]> {
+  const source = loadProjectConfig(cwd);
+  if (!source || source.args.length === 0) {
+    return [];
+  }
+  const args = projectConfigArgsWithoutOverrides(source.args, cliOptions);
+  const summary = source.args.join(' ');
+  if (loadTrustedProjectConfigs()[source.path] === source.hash) {
+    console.log(`Project config ${source.path}: ${summary}`);
+    return args;
+  }
+  if (cliOptions.dryRun) {
+    console.log(`Project config ${source.path} (not yet trusted; a real launch asks first): ${summary}`);
+    return args;
+  }
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    throw new Error(`${source.path} is new or changed and must be approved interactively once (it would add: ${summary}). Run devcon in a terminal, or pass --no-project-config.`);
+  }
+  console.log(`${source.path} is new or has changed. It adds these flags to every launch from this directory:`);
+  console.log(`  ${summary}`);
+  if (!(await promptYesNo('Trust this project config? [y/N] '))) {
+    throw new Error(`Project config not trusted. Edit or remove ${source.path}, or pass --no-project-config.`);
+  }
+  trustProjectConfig(source);
+  return args;
 }
 
 function toPosixPath(input: string): string {
@@ -1952,9 +2056,10 @@ function hasStandardGitDirectory(workspacePath: string): boolean {
 function resolveExtraMountContainerPaths(extraMounts: ExtraMount[], workspaceTarget: string): Array<{
   hostPath: string;
   containerPath: string;
+  readOnly: boolean;
 }> {
   const seenTargets = new Set<string>([workspaceTarget]);
-  const resolved: Array<{ hostPath: string; containerPath: string }> = [];
+  const resolved: Array<{ hostPath: string; containerPath: string; readOnly: boolean }> = [];
 
   for (const extra of extraMounts) {
     const containerPath = path.posix.join(WORKSPACE_ROOT, extra.mountName);
@@ -1962,7 +2067,7 @@ function resolveExtraMountContainerPaths(extraMounts: ExtraMount[], workspaceTar
       throw new Error(`Mount target collision at ${containerPath}. Use PATH:NAME to choose a unique mount name.`);
     }
     seenTargets.add(containerPath);
-    resolved.push({ hostPath: extra.hostPath, containerPath });
+    resolved.push({ hostPath: extra.hostPath, containerPath, readOnly: extra.readOnly });
   }
 
   return resolved;
@@ -3481,7 +3586,13 @@ function printHelp(tools: ToolMap): void {
   console.log('  --temp-git    Mask host .git but provide a temporary git repo/worktree inside the container');
   console.log('  --env NAME    Use a named persistent development environment for this run');
   console.log('  --no-env      Disable the persistent development environment for this run');
-  console.log('  --mount PATH[:NAME] Bind-mount an extra host directory under /workspace/NAME (repeatable)');
+  console.log('  --mount PATH[:NAME][:ro] Bind-mount an extra host directory under /workspace/NAME, optionally read-only (repeatable)');
+  console.log('  --publish [IP:]HOST[:CONTAINER] Publish a container port, on 127.0.0.1 unless IP is given (repeatable)');
+  console.log('  --pass-env NAME[,NAME] Pass host environment variables into the container by name (repeatable)');
+  console.log('  --memory SIZE Cap container memory, swap included (e.g. 16g)');
+  console.log('  --cpus N      Cap container CPU usage (e.g. 4 or 1.5)');
+  console.log('  --ssh-agent   Forward the host SSH agent so git/ssh can use loaded keys without copying them');
+  console.log('  --no-project-config Ignore .devcon.json launch defaults for this run');
   console.log('  --export-patch[=PATH] Export changes from temp-git repo after run (defaults to .devcon/drafts/<ts>.patch)');
   console.log('  --network-host, -network-host Use host networking (helps with VPNs that block Docker bridge DNS/NAT)');
   console.log('                (agent installs and image builds use host networking by default; override via DEVCON_BUILD_NETWORK)');
@@ -3538,6 +3649,62 @@ function appendTerminalEnvironment(dockerArgs: string[], webMode: boolean): void
   }
 }
 
+const SSH_AGENT_CONTAINER_SOCKET = '/run/devcon/ssh-agent.sock';
+// Docker Desktop on macOS exposes the host agent through this fixed VM path.
+const DOCKER_DESKTOP_SSH_AGENT_SOCKET = '/run/host-services/ssh-auth.sock';
+
+function resolveSshAgentSocket(): string {
+  if (process.platform === 'darwin') {
+    return DOCKER_DESKTOP_SSH_AGENT_SOCKET;
+  }
+  const socket = process.env.SSH_AUTH_SOCK;
+  if (!socket) {
+    throw new Error('--ssh-agent requires a running SSH agent (SSH_AUTH_SOCK is not set). Start one with: eval "$(ssh-agent)" && ssh-add');
+  }
+  if (!existsSync(socket)) {
+    throw new Error(`--ssh-agent: SSH_AUTH_SOCK points to ${socket}, which does not exist.`);
+  }
+  return socket;
+}
+
+function appendResourceArgs(dockerArgs: string[], options: {
+  networkHost: boolean;
+  publish?: string[];
+  memory?: string;
+  cpus?: string;
+  sshAgent?: boolean;
+}): void {
+  const published = [...new Set(options.publish ?? [])];
+  if (published.length > 0 && options.networkHost) {
+    console.warn('Ignoring --publish in --network-host mode: container ports are already host ports.');
+  } else {
+    for (const spec of published) {
+      dockerArgs.push('-p', spec);
+    }
+    if (published.length > 0) {
+      console.log(`Published port(s): ${published.join(', ')}`);
+    }
+  }
+
+  if (options.memory) {
+    // Same value for swap: the limit is a real ceiling rather than memory + equal swap.
+    dockerArgs.push('--memory', options.memory, '--memory-swap', options.memory);
+  }
+  if (options.cpus) {
+    dockerArgs.push('--cpus', options.cpus);
+  }
+  if (options.memory || options.cpus) {
+    console.log(`Resource limits: ${[options.memory && `memory ${options.memory}`, options.cpus && `${options.cpus} CPUs`].filter(Boolean).join(', ')}.`);
+  }
+
+  if (options.sshAgent) {
+    const socket = resolveSshAgentSocket();
+    dockerArgs.push('--mount', `type=bind,source=${socket},target=${SSH_AGENT_CONTAINER_SOCKET}`);
+    dockerArgs.push('-e', `SSH_AUTH_SOCK=${SSH_AGENT_CONTAINER_SOCKET}`);
+    console.log('SSH agent forwarded: the container can use your loaded keys (but not read them) while it runs.');
+  }
+}
+
 function buildDockerArgs(options: {
   cwd: string;
   toolName: string;
@@ -3560,6 +3727,11 @@ function buildDockerArgs(options: {
   dryRun?: boolean;
   managedAgentInstall?: boolean;
   webMode: boolean;
+  publish?: string[];
+  passEnv?: string[];
+  memory?: string;
+  cpus?: string;
+  sshAgent?: boolean;
 }): DockerLaunchPlan {
   const dockerArgs: string[] = ['run', '--rm', '-it'];
   appendTerminalEnvironment(dockerArgs, options.webMode);
@@ -3633,6 +3805,8 @@ function buildDockerArgs(options: {
     console.warn('Ignoring --ipv4 in --network-host mode: the container shares host network settings.');
   }
 
+  appendResourceArgs(dockerArgs, options);
+
   const workspaceTarget = options.tool.workdir ?? resolveDefaultWorkspaceTarget(options.cwd);
   const resolvedExtraMounts = resolveExtraMountContainerPaths(options.extraMounts, workspaceTarget);
   dockerArgs.push('--mount', `type=bind,source=${options.cwd},target=${workspaceTarget}`);
@@ -3641,8 +3815,8 @@ function buildDockerArgs(options: {
   dockerArgs.push('-e', `DEVCON_TOOL=${options.toolName}`);
 
   for (const extra of resolvedExtraMounts) {
-    dockerArgs.push('--mount', `type=bind,source=${extra.hostPath},target=${extra.containerPath}`);
-    console.log(`Additional mount enabled: ${extra.hostPath} -> ${extra.containerPath}`);
+    dockerArgs.push('--mount', `type=bind,source=${extra.hostPath},target=${extra.containerPath}${extra.readOnly ? ',readonly' : ''}`);
+    console.log(`Additional ${extra.readOnly ? 'read-only ' : ''}mount enabled: ${extra.hostPath} -> ${extra.containerPath}`);
   }
 
   let agentInstructionPath: string | undefined;
@@ -3856,6 +4030,22 @@ function buildDockerArgs(options: {
     dockerArgs.push('-e', `${key}=${value}`);
   }
 
+  // `-e NAME` makes docker copy the value from its own environment, which the
+  // spawned docker process inherits, so secrets never appear in the argv.
+  const passedEnv = [...new Set(options.passEnv ?? [])];
+  const missingEnv = passedEnv.filter((name) => process.env[name] === undefined);
+  for (const name of passedEnv) {
+    if (process.env[name] !== undefined) {
+      dockerArgs.push('-e', name);
+    }
+  }
+  if (passedEnv.length > missingEnv.length) {
+    console.log(`Passing host environment variable(s): ${passedEnv.filter((name) => !missingEnv.includes(name)).join(', ')}`);
+  }
+  if (missingEnv.length > 0) {
+    console.warn(`Not set on the host, so not passed: ${missingEnv.join(', ')}`);
+  }
+
   let initScriptPath: string | undefined;
   const initScriptLines: string[] = [];
   let tempGitDir: string | undefined;
@@ -3967,13 +4157,62 @@ async function main(): Promise<void> {
     }
     argv = await selectStartupCommand(getCurrentWorkingDirectory());
   }
-  const options = parseArgs(argv);
+  const cliOptions = parseArgs(argv);
   const tools = readTools();
 
-  if (options.helpRequested) {
+  if (cliOptions.helpRequested) {
     printHelp(tools);
     return;
   }
+
+  if (!cliOptions.toolName) {
+    console.error('No tool specified.');
+    printHelp(tools);
+    process.exitCode = 1;
+    return;
+  }
+
+  const subcommand = cliOptions.toolName;
+  if (Object.prototype.hasOwnProperty.call(SUBCOMMAND_ALLOWED_FLAGS, subcommand)) {
+    assertSubcommandFlags(cliOptions, subcommand);
+    const cwd = getCurrentWorkingDirectory();
+    switch (subcommand) {
+      case 'upgrade':
+        if (cliOptions.networkHost) {
+          console.log('Note: devcon upgrade already builds images with host networking; --network-host is redundant.');
+        }
+        await handleUpgradeCommand(cliOptions.toolArgs, cliOptions.dryRun);
+        return;
+      case 'update':
+        await handleUpdateCommand(cliOptions.toolArgs, tools, cliOptions.dryRun);
+        return;
+      case 'rebuild':
+        await handleRebuildCommand(cliOptions.toolArgs, tools, cliOptions.dryRun);
+        return;
+      case 'env':
+        handleEnvironmentCommand(cliOptions.toolArgs, cwd);
+        return;
+      case 'coord':
+        handleCoordCommand(cliOptions.toolArgs, cliOptions.coordGroup ?? COORD_DEFAULT_GROUP);
+        return;
+      case 'sensitive':
+        handleSensitiveCommand(cliOptions.toolArgs, cwd);
+        return;
+      case 'skip-scan':
+        handleSkipScanCommand(cliOptions.toolArgs);
+        return;
+      case 'webhub':
+        await handleWebhubCommand(cliOptions.toolArgs, cwd, cliOptions.dryRun, Object.keys(tools));
+        return;
+      default:
+        throw new Error(`Unhandled subcommand "${subcommand}".`);
+    }
+  }
+
+  const cwd = getCurrentWorkingDirectory();
+  const projectArgs = cliOptions.noProjectConfig ? [] : await resolveProjectConfigArgs(cwd, cliOptions);
+  const options = projectArgs.length > 0 ? parseArgs([...projectArgs, ...argv]) : cliOptions;
+  const toolName = options.toolName!;
 
   const gitModeFlags = Number(options.allowGit) + Number(options.localGit) + Number(options.hideGit) + Number(options.tempGit);
   if (gitModeFlags > 1) {
@@ -3991,150 +4230,12 @@ async function main(): Promise<void> {
     throw new Error('--export-patch is not supported with --web mode.');
   }
 
-  if (!options.toolName) {
-    console.error('No tool specified.');
-    printHelp(tools);
-    process.exitCode = 1;
-    return;
-  }
-
-  if (options.toolName === 'upgrade') {
-    if (options.webMode) {
-      throw new Error('The --web flag cannot be used with "devcon upgrade".');
-    }
-    if (options.imageOverride) {
-      throw new Error('The --image flag cannot be used with "devcon upgrade".');
-    }
-    if (options.allowGit || options.localGit || options.hideGit || options.tempGit || options.forceIpv4 || options.gpu || options.cgroup || options.environmentName || options.disableEnvironment || options.coordFlagProvided || options.label) {
-      throw new Error('Container runtime flags are not supported with "devcon upgrade".');
-    }
-    if (options.networkHost) {
-      console.log('Note: devcon upgrade already builds images with host networking; --network-host is redundant.');
-    }
-    assertNoExtraMounts(options.mountPaths, 'upgrade');
-    await handleUpgradeCommand(options.toolArgs, options.dryRun);
-    return;
-  }
-
-  if (options.toolName === 'update') {
-    if (options.webMode) {
-      throw new Error('The --web flag cannot be used with "devcon update".');
-    }
-    if (options.gpu) {
-      throw new Error('The --gpu flag cannot be used with "devcon update".');
-    }
-    if (options.cgroup) {
-      throw new Error('The --cgroup flag cannot be used with "devcon update".');
-    }
-    if (options.coordFlagProvided || options.label) {
-      throw new Error('Coordination flags cannot be used with "devcon update".');
-    }
-    if (options.imageOverride) {
-      throw new Error('The --image flag cannot be used with "devcon update". Specify the desired image in the tool configuration instead.');
-    }
-    assertNoExtraMounts(options.mountPaths, 'update');
-    await handleUpdateCommand(options.toolArgs, tools, options.dryRun);
-    return;
-  }
-
-  if (options.toolName === 'rebuild') {
-    if (options.webMode) {
-      throw new Error('The --web flag cannot be used with "devcon rebuild".');
-    }
-    if (options.gpu) {
-      throw new Error('The --gpu flag cannot be used with "devcon rebuild".');
-    }
-    if (options.cgroup) {
-      throw new Error('The --cgroup flag cannot be used with "devcon rebuild".');
-    }
-    if (options.coordFlagProvided || options.label) {
-      throw new Error('Coordination flags cannot be used with "devcon rebuild".');
-    }
-    if (options.imageOverride) {
-      throw new Error('The --image flag cannot be used with "devcon rebuild". Specify the desired image in the tool configuration instead.');
-    }
-    assertNoExtraMounts(options.mountPaths, 'rebuild');
-    await handleRebuildCommand(options.toolArgs, tools, options.dryRun);
-    return;
-  }
-
-  const cwd = getCurrentWorkingDirectory();
-
-  if (options.toolName === 'env') {
-    if (options.webMode || options.imageOverride || options.environmentName || options.disableEnvironment || options.gpu || options.coordFlagProvided || options.label) {
-      throw new Error('Container runtime flags are not supported with "devcon env".');
-    }
-    assertNoExtraMounts(options.mountPaths, 'env');
-    handleEnvironmentCommand(options.toolArgs, cwd);
-    return;
-  }
-
-  if (options.toolName === 'coord') {
-    if (options.webMode || options.imageOverride || options.environmentName || options.disableEnvironment || options.gpu || options.cgroup || options.allowGit || options.localGit || options.hideGit || options.tempGit || options.networkHost || options.forceIpv4 || options.label) {
-      throw new Error('Container runtime flags are not supported with "devcon coord".');
-    }
-    assertNoExtraMounts(options.mountPaths, 'coord');
-    handleCoordCommand(options.toolArgs, options.coordGroup ?? COORD_DEFAULT_GROUP);
-    return;
-  }
-
-  if (options.toolName === 'sensitive') {
-    if (options.webMode) {
-      throw new Error('The --web flag cannot be used with "devcon sensitive".');
-    }
-    if (options.gpu) {
-      throw new Error('The --gpu flag cannot be used with "devcon sensitive".');
-    }
-    if (options.imageOverride) {
-      throw new Error('The --image flag cannot be used with "devcon sensitive". This command only manages sensitive-file patterns.');
-    }
-    if (options.coordFlagProvided || options.label) {
-      throw new Error('Coordination flags cannot be used with "devcon sensitive".');
-    }
-    assertNoExtraMounts(options.mountPaths, 'sensitive');
-    handleSensitiveCommand(options.toolArgs, cwd);
-    return;
-  }
-
-  if (options.toolName === 'skip-scan') {
-    if (options.webMode) {
-      throw new Error('The --web flag cannot be used with "devcon skip-scan".');
-    }
-    if (options.gpu) {
-      throw new Error('The --gpu flag cannot be used with "devcon skip-scan".');
-    }
-    if (options.imageOverride) {
-      throw new Error('The --image flag cannot be used with "devcon skip-scan". This command only manages directory scan skips.');
-    }
-    if (options.coordFlagProvided || options.label) {
-      throw new Error('Coordination flags cannot be used with "devcon skip-scan".');
-    }
-    assertNoExtraMounts(options.mountPaths, 'skip-scan');
-    handleSkipScanCommand(options.toolArgs);
-    return;
-  }
-
-  if (options.toolName === 'webhub') {
-    if (options.imageOverride) {
-      throw new Error('The --image flag cannot be used with "devcon webhub".');
-    }
-    if (options.allowGit || options.localGit || options.hideGit || options.tempGit || options.forceIpv4 || options.networkHost || options.gpu || options.environmentName || options.disableEnvironment || options.coordFlagProvided || options.label) {
-      throw new Error('Container runtime flags are not supported with "devcon webhub".');
-    }
-    if (options.webMode) {
-      throw new Error('Do not combine --web with "devcon webhub". Use webhub command arguments instead.');
-    }
-    assertNoExtraMounts(options.mountPaths, 'webhub');
-    await handleWebhubCommand(options.toolArgs, cwd, options.dryRun, Object.keys(tools));
-    return;
-  }
-
   if (options.label && !options.coordGroup) {
     throw new Error('--label requires --coord (or DEVCON_COORD).');
   }
 
   const extraMounts = resolveExtraMounts(options.mountPaths, cwd);
-  const isShell = options.toolName === 'run';
+  const isShell = toolName === 'run';
   let tool: ToolDefinition;
   let autoBuild: AutoBuildConfig | undefined;
   if (isShell) {
@@ -4146,9 +4247,9 @@ async function main(): Promise<void> {
     };
     autoBuild = image === DEFAULT_IMAGE_TAG ? DEFAULT_AUTO_BUILD : undefined;
   } else {
-    const configured = tools[options.toolName];
+    const configured = tools[toolName];
     if (!configured) {
-      console.error(`Unknown tool "${options.toolName}".`);
+      console.error(`Unknown tool "${toolName}".`);
       printHelp(tools);
       process.exitCode = 1;
       return;
@@ -4168,20 +4269,20 @@ async function main(): Promise<void> {
   const persistentEnvironment = resolvePersistentEnvironment(cwd, options.environmentName, options.disableEnvironment, options.dryRun);
 
   if (!isShell) {
-    console.log(`Preparing to launch tool "${options.toolName}" using image "${tool.image}"...`);
+    console.log(`Preparing to launch tool "${toolName}" using image "${tool.image}"...`);
   }
 
   const image = options.imageOverride ?? tool.image;
   await ensureImageAvailable(image, autoBuild);
-  const managedAgentInstall = !isShell && !options.imageOverride && usesManagedAgentInstall(options.toolName, tool);
-  if (managedAgentInstall && !existsSync(agentExecutablePath(options.toolName))) {
-    await installManagedAgent(options.toolName, image, options.dryRun);
+  const managedAgentInstall = !isShell && !options.imageOverride && usesManagedAgentInstall(toolName, tool);
+  if (managedAgentInstall && !existsSync(agentExecutablePath(toolName))) {
+    await installManagedAgent(toolName, image, options.dryRun);
   }
   const networkHost = await maybeEnableHostNetwork(image, options.networkHost, options.dryRun);
   const coordSession = options.coordGroup
     ? registerCoordSession({
       group: options.coordGroup,
-      tool: options.toolName,
+      tool: toolName,
       cwd,
       envName: persistentEnvironment?.name,
       gpu: options.gpu,
@@ -4195,7 +4296,7 @@ async function main(): Promise<void> {
   const launch = buildDockerArgs({
     webMode: options.webMode,
     cwd,
-    toolName: options.toolName,
+    toolName: toolName,
     tool,
     toolArgs: options.toolArgs,
     extraMounts,
@@ -4214,6 +4315,11 @@ async function main(): Promise<void> {
     coordSession,
     dryRun: options.dryRun,
     managedAgentInstall,
+    publish: options.publish,
+    passEnv: options.passEnv,
+    memory: options.memory,
+    cpus: options.cpus,
+    sshAgent: options.sshAgent,
   });
 
   if (options.webMode) {

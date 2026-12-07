@@ -106,7 +106,52 @@ devcon --mount ~/work/notes --mount /tmp/datasets codex
 
 # Choose its name inside /workspace (useful when its folder name collides with the current project)
 devcon --mount ../other/devcon:reference codex
+
+# Mount it read-only (also works together with a name: ../datasets:data:ro)
+devcon --mount ../datasets:ro codex
 ```
+
+### Host resources
+
+These flags grant a single run access to host resources. Each is off by default.
+
+```bash
+devcon --publish 3000 claude            # dev server reachable at http://127.0.0.1:3000 on the host
+devcon --publish 8080:80 run            # host port 8080 -> container port 80
+devcon --publish 0.0.0.0:3000:3000 run  # deliberately expose on all interfaces
+devcon --memory 16g --cpus 4 codex      # cap the whole container
+devcon --pass-env HF_TOKEN,WANDB_API_KEY pi  # copy host env vars in by name
+devcon --ssh-agent --with-git claude    # git push / ssh with your loaded keys
+```
+
+- `--publish` (repeatable) binds to `127.0.0.1` unless you give an address, so dev servers are not exposed to your network by accident. It is ignored with `--network-host`, where container ports already are host ports.
+- `--memory` also sets the swap limit to the same value, so it is a real ceiling. `--cpus` accepts fractions. This caps the whole container; `--cgroup` is the separate tool for limits *inside* it.
+- `--pass-env` (repeatable, comma-separated) passes variables by name, so their values never appear in the `docker` command line or `--dry-run` output. Variables not set on the host are skipped with a warning.
+- `--ssh-agent` mounts the host agent socket (`$SSH_AUTH_SOCK`; Docker Desktop's built-in socket on macOS) and points `SSH_AUTH_SOCK` at it. Code in the container can *use* your loaded keys for as long as it runs, but cannot read them. Prefer `ssh-add -c` (confirm each use) or a dedicated key when running untrusted agents.
+
+### Project defaults (`.devcon.json`)
+
+Put launch defaults in a `.devcon.json` in the project directory (or any parent, up to your home directory) to stop repeating flags:
+
+```json
+{
+  "publish": ["5173"],
+  "mounts": ["../datasets:data:ro"],
+  "passEnv": ["HF_TOKEN"],
+  "memory": "16g",
+  "cpus": 4,
+  "sshAgent": true,
+  "env": "java-21",
+  "git": "local",
+  "coord": "bench"
+}
+```
+
+Supported keys: `image`, `env` (name, or `false` for `--no-env`), `home`, `strict`, `git` (`with`, `local`, `none` or `temp`), `mounts`, `publish`, `passEnv`, `memory`, `cpus`, `sshAgent`, `gpu`, `cgroup`, `networkHost`, `ipv4`, `coord` (`true`, `false` or a group name) and `label`. Relative `mounts` paths are resolved from the config file's directory.
+
+Each key maps onto the matching flag and is validated the same way. Flags on the command line win: `--memory 32g` replaces the config's `memory`, `--no-git` replaces its `git` mode, and list flags (`--publish`, `--mount`, `--pass-env`) add to the config's lists. The config applies only to launches, not to commands like `devcon env` or `devcon update`.
+
+Because a cloned repository can ship a `.devcon.json` that grants mounts, keys or secrets, devcon shows its flags and asks before using a config for the first time and again whenever its content changes. Approvals are stored in `~/.config/devcon/trusted-project-configs.json`. Without a terminal to ask in, an unapproved config is an error. `--dry-run` shows the config without asking. `--no-project-config` ignores it for one run.
 
 ## Web mode (phone + desktop)
 
