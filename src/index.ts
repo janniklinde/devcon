@@ -3241,6 +3241,11 @@ async function handleUpdateCommand(
       throw new Error(`Unknown tool "${name}" specified for update.`);
     }
     if (usesManagedAgentInstall(name, tool)) {
+      // A bare `devcon update` refreshes only agents already installed; naming one installs it.
+      if (targetToolNames.length === 0 && !existsSync(agentExecutablePath(name))) {
+        console.log(`Skipping ${name}: not installed (run "devcon update ${name}" or launch it to install).`);
+        continue;
+      }
       if (dryRun) {
         await installManagedAgent(name, tool.image, true);
       } else {

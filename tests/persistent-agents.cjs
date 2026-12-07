@@ -142,6 +142,16 @@ try {
   runs = loggedRuns();
   assert.equal(runs.length, 12);
   assert.match(runs[11].at(-1), /antigravity\.google\/cli\/install\.sh/);
+  // A bare update refreshes installed agents and skips ones never installed.
+  const before = loggedRuns().length;
+  const bare = devcon(['update']);
+  const updated = loggedRuns().slice(before).map((args) => args.at(-1));
+  assert.ok(updated.includes('@openai/codex@latest'));
+  assert.ok(updated.includes('@anthropic-ai/claude-code@latest'));
+  assert.ok(updated.includes('opencode-ai@latest'));
+  assert.ok(!updated.some((target) => target.includes('pi-coding-agent') || target === 'pi'), 'pi was never installed');
+  assert.match(bare.stdout, /Skipping pi: not installed/);
+
   console.log('persistent agents: targeted update, first-use install, shared mount, and launch reuse passed');
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

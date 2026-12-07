@@ -410,13 +410,13 @@ To refresh the bundled agents, run:
 
 ```bash
 devcon upgrade       # upgrade Devcon itself and rebuild the base image
-devcon update        # update all persistent agents
-devcon update codex  # update only Codex, without rebuilding the image
+devcon update        # update the agents you have installed, then rebuild the image
+devcon update codex  # update (or install) only Codex, without rebuilding the image
 ```
 
 `devcon upgrade [--branch main]` updates the Devcon package from the GitHub repo, runs `npm install`, `npm run build`, and `npm install -g .`, then runs `devcon rebuild` to refresh the base image. It does not update already installed agents; run `devcon update` for those. In a Git checkout it uses `git pull --ff-only` and refuses to continue over uncommitted changes. In a packaged install without `.git`, it builds a temporary clone first, then replaces the installed package after the build succeeds.
 
-`devcon update` runs npm (or Google's install script for `agy`) inside a short-lived container with the shared agent directory mounted. Its npm cache is persistent, so unchanged packages can be reused. Agent update prompts inside Codex and Claude can also update this writable prefix; restart the agent to use the new version. Use `command -v codex` or `command -v claude` in the container to confirm that the executable comes from `/opt/devcon/agents/npm/bin`. Custom tools with an `autoBuild` configuration still use an image rebuild when selected by `devcon update`.
+`devcon update` runs npm (or Google's install script for `agy`) inside a short-lived container with the shared agent directory mounted. A bare `devcon update` skips agents that were never installed; agents install on first launch or when named explicitly. The npm cache lives only inside the install container, so it does not grow persistent storage. Agent update prompts inside Codex and Claude can also update this writable prefix; restart the agent to use the new version. Use `command -v codex` or `command -v claude` in the container to confirm that the executable comes from `/opt/devcon/agents/npm/bin`. Custom tools with an `autoBuild` configuration still use an image rebuild when selected by `devcon update`.
 
 Agent installs and image builds use host networking by default so package downloads work on VPNs that break Docker bridge DNS/NAT. Override it with `DEVCON_BUILD_NETWORK=<mode>` (for example `DEVCON_BUILD_NETWORK=default`), or `DEVCON_BUILD_NETWORK=off` to omit the flag entirely. Passing `--network-host` to `devcon upgrade` is accepted but redundant.
 
