@@ -1,6 +1,6 @@
 # devcon
 
-`devcon` is a Linux-only CLI that launches AI coding agents like Codex CLI, Claude Code, OpenCode, Pi, or Antigravity CLI in fresh Docker containers that already have your working directory wired up. Install globally (`npm install -g devcon`) and run `devcon codex` (or `devcon claude`, `devcon opencode`, `devcon pi`, or `devcon agy`) from any project to get a locked-down shell. If no image is configured, Devcon defaults to a local `devcon:latest` base image; the first time you run a bundled tool, the CLI offers to build the image and installs that agent into persistent storage.
+`devcon` is a CLI that launches AI coding agents like Codex CLI, Claude Code, OpenCode, Pi, or Antigravity CLI in fresh Docker containers that already have your working directory wired up. On macOS it can instead run them natively inside a Seatbelt sandbox (`--backend macos`, see [Native macOS sandbox](#native-macos-sandbox---backend-macos)). Install globally (`npm install -g devcon`) and run `devcon codex` (or `devcon claude`, `devcon opencode`, `devcon pi`, or `devcon agy`) from any project to get a locked-down shell. If no image is configured, Devcon defaults to a local `devcon:latest` base image; the first time you run a bundled tool, the CLI offers to build the image and installs that agent into persistent storage.
 
 ## What it does
 
@@ -20,7 +20,7 @@
 
 ## Installation
 
-You need Docker installed and running. Only Linux hosts are supported for now because the CLI relies on Unix-specific APIs such as `getuid`/`getgid`.
+You need Docker installed and running, on Linux. On macOS you can skip Docker and use the native sandbox backend instead (`--backend macos`), which needs only Node.js and npm.
 
 If you're working from a clone (like this repo), build and install the CLI locally:
 
@@ -147,7 +147,7 @@ Put launch defaults in a `.devcon.json` in the project directory (or any parent,
 }
 ```
 
-Supported keys: `image`, `env` (name, or `false` for `--no-env`), `home`, `strict`, `git` (`with`, `local`, `none` or `temp`), `mounts`, `publish`, `passEnv`, `memory`, `cpus`, `sshAgent`, `gpu`, `cgroup`, `networkHost`, `ipv4`, `coord` (`true`, `false` or a group name) and `label`. Relative `mounts` paths are resolved from the config file's directory.
+Supported keys: `backend` (`docker` or `macos`), `keychain`, `image`, `env` (name, or `false` for `--no-env`), `home`, `strict`, `git` (`with`, `local`, `none` or `temp`), `mounts`, `publish`, `passEnv`, `memory`, `cpus`, `sshAgent`, `gpu`, `cgroup`, `networkHost`, `ipv4`, `coord` (`true`, `false` or a group name) and `label`. Relative `mounts` paths are resolved from the config file's directory.
 
 Each key maps onto the matching flag and is validated the same way. Flags on the command line win: `--memory 32g` replaces the config's `memory`, `--no-git` replaces its `git` mode, and list flags (`--publish`, `--mount`, `--pass-env`) add to the config's lists. The config applies only to launches, not to commands like `devcon env` or `devcon update`.
 
@@ -211,7 +211,9 @@ Environment alternatives:
 
 Useful flags (place before `--` that separates devcon flags from tool args):
 
-- `--dry-run` – Print the assembled `docker run` invocation instead of executing it.
+- `--dry-run` – Print the assembled `docker run` invocation (or, with `--backend macos`, the Seatbelt profile and `sandbox-exec` command) instead of executing it.
+- `--backend docker|macos` – Choose the isolation backend for this run (default `docker`; set `DEVCON_BACKEND=macos` to change the default). See [Native macOS sandbox](#native-macos-sandbox---backend-macos).
+- `--keychain` / `--no-keychain` – macOS backend only: allow the sandbox to use your login keychain (off by default).
 - `--strict` – Use Docker's stricter default seccomp/AppArmor sandbox instead of Devcon's bwrap-friendly default.
 - `--home` / `--no-home` – Force-enable or force-disable home-directory sharing for this run.
 - `--image=NAME` – Override the docker image configured for the tool.
@@ -348,26 +350,94 @@ devcon codex --with-git -- git add src/index.ts
 devcon codex -- --dry-run "my prompt"
 ```
 
+## Native macOS sandbox (`--backend macos`)
+
+On macOS, devcon can run agents directly on the host inside a Seatbelt sandbox (`sandbox-exec`, the mechanism Codex CLI and Claude Code use for their own sandboxes) instead of in a Docker container. There is no VM, no image to build and no file-sharing overhead, and agents run as native macOS processes, so macOS toolchains (Xcode command-line tools, Homebrew software) work.
+
+```bash
+devcon --backend macos claude
+export DEVCON_BACKEND=macos   # make it the default
+devcon codex
+devcon --backend macos --dry-run pi   # print the generated profile and command
+devcon doctor --backend macos
+```
+
+Or put `"backend": "macos"` in `.devcon.json`.
+
+### What the sandbox allows
+
+Seatbelt cannot give the agent a different filesystem; the agent sees real host paths, and the profile decides what it can access. Your workspace keeps its real path (not `/workspace/<name>`), and `DEVCON_WORKSPACE` points to it.
+
+- **Readable:** system locations (`/usr`, `/System`, `/Library`, `/opt/homebrew`, ...), and the paths below. The contents of your home directory, `/Users`, `/Volumes` and your per-user temp area are hidden. File names and metadata stay visible, so path resolution works.
+- **Writable:** the workspace, extra `--mount` paths (`:ro` makes them read-only; the `:NAME` part has no effect because paths are not renamed), the persistent environment, the shared agent install, the tool's `writablePaths` (e.g. `~/.claude`, `~/.codex`), `~/.agents/skills`, a private `$TMPDIR`, `/tmp`, and the per-user cache directory used by system frameworks.
+- **Denied:** sensitive paths (`.env*`, `.git-credentials`, Git hooks, ... and your `devcon sensitive` patterns). They can be neither read nor written. The agent gets "Operation not permitted" where a container would see an empty placeholder.
+- **Processes:** child processes inherit the sandbox. The profile blocks LaunchServices, Apple Events and job submission, so sandboxed code cannot open apps, run AppleScript or start processes outside the sandbox. Signals reach only processes in the same sandbox.
+- **Network:** shared with the host. Outbound and inbound connections are allowed. Unix sockets are limited to DNS, sockets in the session's `$TMPDIR`, and the SSH agent with `--ssh-agent`, so the sandbox cannot reach the Docker socket or a tmux server.
+- **Environment:** the sandbox starts from a clean environment, like a container: terminal settings, locale, `HOME`, devcon's variables, and only the host variables you name with `--pass-env`. `sudo` and `brew` are replaced by the `devcon-env` explainer.
+
+`--home` shares your home directory (read-only with `DEVCON_HOME_READONLY=1`). Sensitive paths stay denied.
+
+### Differences from the Docker backend
+
+| | Docker | macOS sandbox |
+| --- | --- | --- |
+| Agent installs | Linux builds in `~/.local/share/devcon/agents` | macOS builds in `~/.local/share/devcon/agents-macos`, installed with the host's npm. Install scripts run inside a sandbox that can write only to that directory. |
+| Persistent environments | `~/.local/share/devcon/environments/<id>` at `/opt/devcon/env` | Same environment names and budgets and the same install variables, with separate storage in `~/.local/share/devcon/environments-macos/<id>` at its real path. Installs must be macOS builds. Installs into the home directory fail instead of being discarded. |
+| Default read-only `.git` | `.git/config` hidden | `.git/config` **readable** but not writable, because git refuses to run when it cannot read it. Credentials embedded in remote URLs would be visible; use `--no-git` if that matters. Hooks, credentials and the other private metadata stay denied. |
+| `--local-git` | Remote URLs hidden | Repository config readable (not writable); hooks and credentials denied. |
+| Shared skills | `~/.agents/skills` overlaid onto `~/.claude/skills` and `~/.gemini/config/skills` | Codex, OpenCode and Pi use `~/.agents/skills` natively. Claude Code and Antigravity keep their own skills directories, because Seatbelt cannot overlay one directory onto another. Antigravity also does not receive devcon's instructions as a rule file; they are at `$DEVCON_AGENT_INSTRUCTIONS`. |
+| `--publish`, `--network-host`, `--ipv4` | Container networking | Not needed: ports opened in the sandbox are host ports. `--publish` and `--ipv4` are ignored with a warning. |
+| `--gpu`, `--cgroup`, `--memory`, `--cpus`, `--image`, `--strict` | Supported | Rejected: Seatbelt has no equivalent. |
+| Custom tools (`tools.json`) | Run from `image` | `image` and `workdir` are ignored; `command` runs from the host's `PATH`. |
+| Web mode, `webhub`, `--coord`, `--temp-git`, `--ssh-agent`, `.devcon.json` | Supported | Supported |
+
+### Logins and the keychain
+
+On macOS, Claude Code (and some other CLIs) keep their login in the macOS keychain. The sandbox has no keychain access by default, because the keychain also holds other tools' tokens (for example `gh`'s) that the `security` command could read. Choose one:
+
+- Pass a token by name, for example `claude setup-token` once on the host, then `devcon --backend macos --pass-env CLAUDE_CODE_OAUTH_TOKEN claude`, or `--pass-env ANTHROPIC_API_KEY` / `OPENAI_API_KEY`.
+- Log in inside the sandbox if the agent can store credentials in its config directory (Codex stores its login under `~/.codex` by default).
+- Pass `--keychain` (or `"keychain": true`) to let the sandbox use your login keychain, within the keychain's own access controls.
+
+### Limitations
+
+- Seatbelt (`sandbox-exec`) is deprecated by Apple but remains the sandbox used by Codex CLI, Claude Code and Chromium. Its rules are path-based and decided once, when the session starts, like the container's mounts. A `.env` file created during the session is not masked.
+- A Seatbelt sandbox cannot start another one inside it. Codex therefore launches with its own sandbox turned off, as it does in containers. An agent configured to sandbox its commands itself (for example Claude Code's sandbox setting) will fail to.
+- Tools installed under your home directory (`~/.cargo`, `~/.pyenv`, `~/go`, ...) are hidden. Use the persistent environment, or a read-only `--mount`. Node.js is the exception: its installation is readable even under `~/.nvm`, because the agents need it.
+- There are no CPU or memory limits.
+
 ## Persistent development environments
 
 Devcon automatically creates one persistent environment for each workspace on its first tool launch. The container itself remains disposable; the dedicated environment directory under `~/.local/share/devcon/environments/` persists. Workspace-to-environment assignments are stored in `~/.config/devcon/environments.json`.
 
-Inside the container, the environment is mounted at `/opt/devcon/env`. Devcon configures `PATH`, `VIRTUAL_ENV`, `JAVA_HOME`, and Python, uv, Maven, Gradle, Cargo, and Rustup cache/install locations to use it. Bundled agents use a separate shared npm prefix described below; custom tools continue to use the workspace environment's npm prefix. Built-in agents receive explicit system instructions to run `devcon-env info` before installing project dependencies and not to retry `sudo`, `apt`, or system `pip`. `sudo`, `apt`, and `apt-get` are replaced with explanatory shims that point agents back to `devcon-env` instead of returning an ambiguous permission error.
+Inside the container, the environment is mounted at `/opt/devcon/env` (`$DEVCON_ENV`). Agents install what they need themselves; devcon points the usual install locations into the environment, so those installs persist instead of landing in the home directory, which is not kept:
+
+| Tool | Variables pointing into the environment |
+| --- | --- |
+| Python (pip, uv) | `VIRTUAL_ENV` (create the venv with `python3 -m venv "$VIRTUAL_ENV"` or `uv venv "$VIRTUAL_ENV"`), `PIP_CACHE_DIR`, `UV_CACHE_DIR`, `UV_PYTHON_INSTALL_DIR`, `UV_TOOL_DIR`, `UV_TOOL_BIN_DIR` |
+| pipx | `PIPX_HOME`, `PIPX_BIN_DIR` |
+| npm globals | `NPM_CONFIG_PREFIX` (bundled agents use the shared agent prefix described below) |
+| Rust | `CARGO_HOME`, `RUSTUP_HOME` |
+| Go | `GOPATH`, `GOBIN` |
+| Bun, nvm, SDKMAN | `BUN_INSTALL`, `NVM_DIR`, `SDKMAN_DIR` |
+| Java | `JAVA_HOME` (`$DEVCON_ENV/java/current`; unpack a JDK under `$DEVCON_ENV/java` and link it), `MAVEN_OPTS` (local repository), `GRADLE_USER_HOME` |
+| Standalone binaries | `$DEVCON_ENV/bin`, on `PATH`; `XDG_BIN_HOME` and `UV_UNMANAGED_INSTALL` point there for `curl \| sh` installers, and `INSTALLER_NO_MODIFY_PATH=1` stops them editing shell startup files |
+
+`XDG_DATA_HOME` and the other XDG directories are left alone, because agents such as OpenCode keep their logins there.
+
+Built-in agents receive system instructions describing this, and not to retry `sudo` or `apt`. `sudo`, `apt`, and `apt-get` are replaced with explanatory shims that point agents to `devcon-env info` instead of returning an ambiguous permission error.
 
 Common flows:
 
 ```bash
-# Inspect exact paths, current usage, and installation instructions (inside a tool container)
+# Inspect paths, current usage, and where tools install (inside a tool container)
 devcon-env info
 devcon-env info --json       # machine-readable status for agents/scripts
 
-# Persistent Python using the image's Python version
-devcon-env python ensure
-python -m pip install pytest
-
-# Persistent Eclipse Temurin JDK (downloaded from the Adoptium API)
-devcon-env java ensure 21
-java -version
+# What an agent typically does
+python3 -m venv "$VIRTUAL_ENV" && pip install pytest
+curl -LsSf https://astral.sh/uv/install.sh | sh    # lands in $DEVCON_ENV/bin
+uv python install 3.13
 
 # Manage environments from the host
 devcon env list
@@ -396,7 +466,7 @@ This only centralizes global skills. Repository-local discovery remains harness-
 
 ## Default image (`devcon:latest`)
 
-The bundled tools (`codex`, `claude`, `opencode`, `pi`, `agy`) use an image named `devcon:latest` with Node.js 22 and common system utilities. Agent CLIs are installed separately, on first use, into `~/.local/share/devcon/agents/` on the host. This directory is mounted at `/opt/devcon/agents` and shared across workspaces, including sessions started with `--no-env`. The bundled agent executable in that directory is first on `PATH`, and global npm installs made inside bundled agent sessions use the same persistent prefix. The image no longer includes general Python data science packages; use `devcon-env python ensure` and install the packages a project needs in its environment.
+The bundled tools (`codex`, `claude`, `opencode`, `pi`, `agy`) use an image named `devcon:latest` with Node.js 22 and common system utilities. Agent CLIs are installed separately, on first use, into `~/.local/share/devcon/agents/` on the host. This directory is mounted at `/opt/devcon/agents` and shared across workspaces, including sessions started with `--no-env`. The bundled agent executable in that directory is first on `PATH`, and global npm installs made inside bundled agent sessions use the same persistent prefix. The image no longer includes general Python data science packages; agents install the packages a project needs into its persistent environment.
 
 On the first run Devcon checks whether the image exists locally; if not, you’ll see a `Build it now? [y/N]` prompt. Answer `y` and the CLI builds the base image. It then installs the selected agent once. Later launches use the stored executable without an image rebuild.
 

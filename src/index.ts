@@ -17,10 +17,20 @@ import {
   cpSync,
   chmodSync,
   renameSync,
+  symlinkSync,
 } from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import * as readline from 'readline';
+import {
+  buildSeatbeltProfile,
+  canonicalPath,
+  SEATBELT_TTY_PARAM,
+  SeatbeltPath,
+  SeatbeltProfileSpec,
+} from './seatbelt';
+
+type Backend = 'docker' | 'macos';
 
 interface ToolDefinition {
   image: string;
@@ -40,6 +50,8 @@ interface ToolMap {
 
 interface CliOptions {
   toolName?: string;
+  backend: Backend;
+  keychain: boolean;
   toolArgs: string[];
   dryRun: boolean;
   imageOverride?: string;
@@ -134,9 +146,19 @@ interface CoordSession {
   hostPid: number;
 }
 
-interface DockerLaunchPlan {
+interface LaunchPlan {
   command: string;
   args: string[];
+  // macOS backend: the complete environment of the sandboxed process. Docker
+  // plans leave this unset because the container gets its environment via -e.
+  env?: Record<string, string>;
+  // macOS backend: host variables copied in by name (values never enter argv).
+  passEnv?: string[];
+  // macOS backend: index in args of the "DEVCON_TTY=..." sandbox parameter,
+  // which a web launcher fills in with the tmux pane's tty at run time.
+  ttyArgIndex?: number;
+  // macOS backend: the generated Seatbelt profile, for --dry-run output.
+  profile?: string;
   cleanup: () => void;
   cleanupTargets: string[];
   tempGitDir?: string;
@@ -162,6 +184,11 @@ const ENVIRONMENT_CONTAINER_PATH = '/opt/devcon/env';
 const AGENT_STORAGE_PATH = path.join(os.homedir(), '.local', 'share', 'devcon', 'agents');
 const AGENT_CONTAINER_PATH = '/opt/devcon/agents';
 const AGENT_NPM_PREFIX = `${AGENT_CONTAINER_PATH}/npm`;
+// The macOS backend runs agents natively, so it keeps its own macOS builds of
+// agents and environments apart from the Linux ones used in containers.
+const AGENT_STORAGE_PATH_MACOS = path.join(os.homedir(), '.local', 'share', 'devcon', 'agents-macos');
+const ENVIRONMENT_STORAGE_PATH_MACOS = path.join(os.homedir(), '.local', 'share', 'devcon', 'environments-macos');
+const SANDBOX_EXEC_PATH = '/usr/bin/sandbox-exec';
 const AGENT_PACKAGES: Record<string, string> = {
   codex: '@openai/codex',
   claude: '@anthropic-ai/claude-code',
@@ -179,6 +206,7 @@ const AGENT_INSTALLERS: Record<string, string> = {
 const ENVIRONMENT_HELPER_HOST_PATH = path.resolve(__dirname, '..', 'docker', 'devcon', 'devcon-env');
 const ENVIRONMENT_HELPER_CONTAINER_PATH = '/usr/local/bin/devcon-env';
 const COORD_HELPER_HOST_PATH = path.resolve(__dirname, '..', 'docker', 'devcon', 'devcon-coord');
+const MKTEMP_HELPER_HOST_PATH = path.resolve(__dirname, '..', 'docker', 'devcon', 'devcon-mktemp');
 const COORD_HELPER_CONTAINER_PATH = '/usr/local/bin/devcon-coord';
 const COORD_CONTAINER_DIR = '/run/devcon/coord';
 const COORD_DEFAULT_GROUP = 'default';
@@ -310,16 +338,80 @@ function buildOpenCodeRuntimeConfig(instructionPath: string): string {
   });
 }
 
-function buildEnvironmentAgentInstructions(environment: PersistentEnvironment, managedAgentInstall = false): string {
+// Points common tools' install locations into the persistent environment, so
+// whatever an agent installs survives the session instead of landing in the
+// home directory, which is not persistent in containers and not writable under
+// the macOS sandbox. XDG_DATA_HOME and friends are deliberately left alone:
+// agents keep their own logins there.
+function persistentEnvironmentVariables(
+  root: string,
+  environment: PersistentEnvironment,
+  managedAgentInstall: boolean,
+): { variables: Array<[string, string]>; binDirs: string[] } {
+  const variables: Array<[string, string]> = [
+    ['DEVCON_ENV', root],
+    ['DEVCON_ENV_NAME', environment.name],
+    ['DEVCON_ENV_MAX_BYTES', String(environment.maxBytes)],
+    ['VIRTUAL_ENV', `${root}/python`],
+    ['JAVA_HOME', `${root}/java/current`],
+    ['PIP_CACHE_DIR', `${root}/cache/pip`],
+    ['UV_CACHE_DIR', `${root}/cache/uv`],
+    ['UV_PYTHON_INSTALL_DIR', `${root}/uv/python`],
+    ['UV_TOOL_DIR', `${root}/uv/tools`],
+    ['UV_TOOL_BIN_DIR', `${root}/bin`],
+    // curl | sh installers: uv's (and other cargo-dist ones') install here
+    // without writing an update receipt to ~/.config or editing shell rc files.
+    ['UV_UNMANAGED_INSTALL', `${root}/bin`],
+    ['INSTALLER_NO_MODIFY_PATH', '1'],
+    ['XDG_BIN_HOME', `${root}/bin`],
+    ['PIPX_HOME', `${root}/pipx`],
+    ['PIPX_BIN_DIR', `${root}/bin`],
+    ['GRADLE_USER_HOME', `${root}/gradle`],
+    ['MAVEN_OPTS', `-Dmaven.repo.local=${root}/maven/repository`],
+    ['CARGO_HOME', `${root}/cargo`],
+    ['RUSTUP_HOME', `${root}/rustup`],
+    ['GOPATH', `${root}/go`],
+    ['GOBIN', `${root}/bin`],
+    ['BUN_INSTALL', `${root}/bun`],
+    ['NVM_DIR', `${root}/nvm`],
+    // The SDKMAN installer refuses to run if this directory already exists.
+    ['SDKMAN_DIR', `${root}/sdkman`],
+  ];
+  if (!managedAgentInstall) {
+    variables.push(['NPM_CONFIG_PREFIX', `${root}/npm`]);
+  }
+  const binDirs = ['python/bin', 'java/current/bin', 'bin', 'npm/bin', 'cargo/bin', 'bun/bin'].map((dir) => `${root}/${dir}`);
+  return { variables, binDirs };
+}
+
+function buildEnvironmentAgentInstructions(
+  environment: PersistentEnvironment,
+  managedAgentInstall = false,
+  backend: Backend = 'docker',
+): string {
+  const envRoot = backend === 'macos' ? environment.hostPath : ENVIRONMENT_CONTAINER_PATH;
+  const agentPrefix = backend === 'macos' ? path.join(AGENT_STORAGE_PATH_MACOS, 'npm') : AGENT_NPM_PREFIX;
   return [
-    'You are running in a Devcon container with a persistent, non-root development environment.',
-    `The active environment is "${environment.name}" at ${ENVIRONMENT_CONTAINER_PATH}.`,
-    'Before installing any runtime or dependency, run `devcon-env info` and follow its installation contract.',
-    'Do not repeatedly try sudo, apt, apt-get, or system pip; they are intentionally unavailable.',
-    'Use `devcon-env python ensure` before pip installs and `devcon-env java ensure 21` (or another major) for a JDK.',
-    `Install standalone tools under ${ENVIRONMENT_CONTAINER_PATH}/bin. Content there persists across sessions and counts toward a soft size budget.`,
-    managedAgentInstall ? `The bundled agent CLI uses a shared prefix at ${AGENT_NPM_PREFIX}; upgrading that CLI there persists across workspaces.` : undefined,
+    backend === 'macos'
+      ? 'You are running in a Devcon macOS sandbox with a persistent development environment.'
+      : 'You are running in a Devcon container with a persistent, non-root development environment.',
+    `The active environment is "${environment.name}" at ${envRoot} ($DEVCON_ENV). Everything installed under it persists across sessions and counts toward a soft size budget.`,
+    'Install the runtimes, packages, and tools you need yourself, under this directory. Common tools already install there: pip/uv into the venv at $VIRTUAL_ENV (create it first with `python3 -m venv "$VIRTUAL_ENV"` or `uv venv "$VIRTUAL_ENV"`), uv-managed Pythons and tools, pipx, npm globals, Cargo/rustup, Go, Bun, nvm, SDKMAN, Maven, and Gradle.',
+    `Put standalone binaries in ${envRoot}/bin, which is on PATH. For a JDK, unpack it under ${envRoot}/java and point ${envRoot}/java/current at its home (that is JAVA_HOME).`,
+    backend === 'macos'
+      ? 'Do not install into the home directory or system locations (they are not writable here), and do not retry sudo or brew; they are intentionally unavailable.'
+      : 'Do not install into the home directory or system locations (they do not persist), and do not retry sudo, apt, or apt-get; they are intentionally unavailable.',
+    'Run `devcon-env info` to see the environment\'s paths and current usage.',
+    managedAgentInstall ? `The bundled agent CLI uses a shared prefix at ${agentPrefix}; upgrading that CLI there persists across workspaces.` : undefined,
   ].filter((line): line is string => Boolean(line)).join('\n');
+}
+
+function buildMacosSandboxAgentInstructions(workspace: string, tmpDir: string): string {
+  return [
+    'You are running inside a macOS Seatbelt sandbox started by Devcon, directly on the host rather than in a container.',
+    `You can write to the workspace (${workspace}), to $TMPDIR (${tmpDir}) and /tmp, and to paths Devcon granted for this session; other writes fail with "Operation not permitted".`,
+    'Most of the home directory is unreadable, and launching GUI apps, AppleScript, and system package managers is blocked. Do not try to work around these restrictions.',
+  ].join('\n');
 }
 
 function buildSharedSkillsAgentInstructions(skillsPath: string): string {
@@ -379,6 +471,21 @@ function validateSessionLabel(raw: string): string {
     throw new Error('--label must be at most 64 characters.');
   }
   return trimmed;
+}
+
+function parseBackend(raw: string, source: string): Backend {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'docker') {
+    return 'docker';
+  }
+  if (normalized === 'macos' || normalized === 'seatbelt') {
+    return 'macos';
+  }
+  throw new Error(`Unsupported ${source} "${raw}". Use "docker" or "macos".`);
+}
+
+function parseBackendEnvDefault(value: string | undefined): Backend {
+  return value && value.trim() ? parseBackend(value, 'DEVCON_BACKEND value') : 'docker';
 }
 
 function parseBooleanEnv(value: string | undefined): boolean {
@@ -1013,15 +1120,26 @@ function environmentDiskUsage(root: string): number {
   return total;
 }
 
-function environmentPath(id: string): string {
-  return path.join(ENVIRONMENT_STORAGE_PATH, id);
+function environmentPath(id: string, backend: Backend = 'docker'): string {
+  return path.join(backend === 'macos' ? ENVIRONMENT_STORAGE_PATH_MACOS : ENVIRONMENT_STORAGE_PATH, id);
 }
 
-function materializeEnvironment(record: EnvironmentRecord): { hostPath: string } {
-  const hostPath = environmentPath(record.id);
+// An environment record has separate storage per backend: Linux binaries
+// installed in a container cannot run natively on macOS, and vice versa.
+function existingEnvironmentPaths(id: string): string[] {
+  return (['docker', 'macos'] as Backend[]).map((backend) => environmentPath(id, backend)).filter((entry) => existsSync(entry));
+}
+
+function environmentRecordDiskUsage(id: string): number {
+  return existingEnvironmentPaths(id).reduce((total, entry) => total + environmentDiskUsage(entry), 0);
+}
+
+function materializeEnvironment(record: EnvironmentRecord, backend: Backend = 'docker'): { hostPath: string } {
+  const hostPath = environmentPath(record.id, backend);
   mkdirSync(hostPath, { recursive: true, mode: 0o700 });
   chmodSync(hostPath, 0o700);
-  for (const relative of ['bin', 'cache', 'java', 'npm', 'cargo', 'rustup', 'maven', 'gradle']) {
+  // nvm's installer requires NVM_DIR to exist; SDKMAN's refuses if its directory does.
+  for (const relative of ['bin', 'cache', 'java', 'npm', 'cargo', 'rustup', 'maven', 'gradle', 'nvm']) {
     mkdirSync(path.join(hostPath, relative), { recursive: true });
   }
   return { hostPath };
@@ -1073,7 +1191,13 @@ function warnEnvironmentBudget(environment: PersistentEnvironment | undefined): 
   }
 }
 
-function resolvePersistentEnvironment(cwd: string, requestedName: string | undefined, disabled: boolean, dryRun = false): PersistentEnvironment | undefined {
+function resolvePersistentEnvironment(
+  cwd: string,
+  requestedName: string | undefined,
+  disabled: boolean,
+  dryRun = false,
+  backend: Backend = 'docker',
+): PersistentEnvironment | undefined {
   if (disabled) {
     return undefined;
   }
@@ -1104,7 +1228,7 @@ function resolvePersistentEnvironment(cwd: string, requestedName: string | undef
       }
     }
   }
-  const hostPath = dryRun ? environmentPath(record.id) : materializeEnvironment(record).hostPath;
+  const hostPath = dryRun ? environmentPath(record.id, backend) : materializeEnvironment(record, backend).hostPath;
   const environment: PersistentEnvironment = { ...record, hostPath, usedBytes: environmentDiskUsage(hostPath) };
   const used = environment.usedBytes;
   if (used > environment.maxBytes) {
@@ -1135,7 +1259,7 @@ function handleEnvironmentCommand(args: string[], cwd: string): void {
       return;
     }
     for (const record of registry.environments) {
-      const used = environmentDiskUsage(environmentPath(record.id));
+      const used = environmentRecordDiskUsage(record.id);
       const marker = record.id === currentId ? '*' : ' ';
       console.log(`${marker} ${record.name}  ${formatBytes(used)} / ${formatBytes(record.maxBytes)}  ${record.id}`);
     }
@@ -1165,7 +1289,11 @@ function handleEnvironmentCommand(args: string[], cwd: string): void {
     if (!sourceRef || !newName) throw new Error('Usage: devcon env clone SOURCE NEW_NAME [--size 10G]');
     const source = findEnvironment(registry, sourceRef);
     const record = createEnvironment(registry, newName, args.some((arg) => arg.startsWith('--size')) ? parseEnvironmentCommandSize(args.slice(3)) : source.maxBytes);
-    cpSync(environmentPath(source.id), environmentPath(record.id), { recursive: true, force: true });
+    for (const backend of ['docker', 'macos'] as Backend[]) {
+      if (existsSync(environmentPath(source.id, backend))) {
+        cpSync(environmentPath(source.id, backend), environmentPath(record.id, backend), { recursive: true, force: true });
+      }
+    }
     saveEnvironmentRegistry(registry);
     console.log(`Cloned environment "${source.name}" to "${record.name}".`);
     return;
@@ -1185,7 +1313,9 @@ function handleEnvironmentCommand(args: string[], cwd: string): void {
     if (!reference) throw new Error('No environment is attached to this workspace.');
     const record = findEnvironment(registry, reference);
     const hostPath = environmentPath(record.id);
-    console.log(`Name: ${record.name}\nID: ${record.id}\nPath: ${hostPath}\nUsage: ${formatBytes(environmentDiskUsage(hostPath))} / ${formatBytes(record.maxBytes)}\nCreated: ${record.createdAt}`);
+    const macosPath = environmentPath(record.id, 'macos');
+    const macosLine = existsSync(macosPath) ? `\nmacOS path: ${macosPath} (${formatBytes(environmentDiskUsage(macosPath))})` : '';
+    console.log(`Name: ${record.name}\nID: ${record.id}\nPath: ${hostPath}${macosLine}\nUsage: ${formatBytes(environmentRecordDiskUsage(record.id))} / ${formatBytes(record.maxBytes)}\nCreated: ${record.createdAt}`);
     return;
   }
   if (subcommand === 'delete') {
@@ -1200,7 +1330,9 @@ function handleEnvironmentCommand(args: string[], cwd: string): void {
     for (const [workspace, id] of Object.entries(registry.workspaceDefaults)) {
       if (id === record.id) delete registry.workspaceDefaults[workspace];
     }
-    rmSync(environmentPath(record.id), { recursive: true, force: true });
+    for (const backend of ['docker', 'macos'] as Backend[]) {
+      rmSync(environmentPath(record.id, backend), { recursive: true, force: true });
+    }
     saveEnvironmentRegistry(registry);
     console.log(`Deleted environment "${record.name}".`);
     return;
@@ -1467,6 +1599,9 @@ const FLAG_SPECS: FlagSpec[] = [
   { names: ['--env'], value: 'required', group: 'env', example: '--env NAME', apply: (o, v) => { o.environmentName = v; } },
   { names: ['--no-env'], group: 'env', apply: (o) => { o.disableEnvironment = true; } },
   { names: ['--image'], value: 'required', example: '--image alpine:latest', apply: (o, v) => { o.imageOverride = v; } },
+  { names: ['--backend'], value: 'required', example: '--backend macos', apply: (o, v) => { o.backend = parseBackend(v!, '--backend value'); } },
+  { names: ['--keychain'], group: 'keychain', apply: (o) => { o.keychain = true; } },
+  { names: ['--no-keychain'], group: 'keychain', apply: (o) => { o.keychain = false; } },
 ];
 
 const FLAG_SPEC_BY_NAME = new Map<string, FlagSpec>(
@@ -1481,14 +1616,14 @@ function flagGroup(spec: FlagSpec): string {
 // runtime flag that would be silently ignored, so it is rejected instead.
 const SUBCOMMAND_ALLOWED_FLAGS: Record<string, string[]> = {
   upgrade: ['--dry-run', '--network-host'],
-  update: ['--dry-run', '--network-host'],
+  update: ['--dry-run', '--network-host', '--backend'],
   rebuild: ['--dry-run', '--network-host'],
   env: ['--dry-run'],
   coord: ['--dry-run', '--coord'],
   sensitive: ['--dry-run'],
   'skip-scan': ['--dry-run'],
   webhub: ['--dry-run'],
-  doctor: [],
+  doctor: ['--backend'],
 };
 
 function parsePortNumber(raw: string, flag: string): number {
@@ -1548,6 +1683,8 @@ function validateCpuLimit(raw: string): string {
 function defaultCliOptions(): CliOptions {
   return {
     toolName: undefined,
+    backend: parseBackendEnvDefault(process.env.DEVCON_BACKEND),
+    keychain: false,
     toolArgs: [],
     dryRun: false,
     imageOverride: undefined,
@@ -1695,6 +1832,8 @@ function configList(flag: string): ProjectConfigKey {
 
 const PROJECT_CONFIG_KEYS: Record<string, ProjectConfigKey> = {
   image: configString('--image'),
+  backend: configString('--backend'),
+  keychain: configBoolean('--keychain', '--no-keychain'),
   env: (value, key, configDir) => (value === false ? ['--no-env'] : configString('--env')(value, key, configDir)),
   home: configBoolean('--home', '--no-home'),
   strict: configBoolean('--strict'),
@@ -2551,7 +2690,7 @@ function buildShellCommand(command: string, args: string[]): string {
 }
 
 function createWebLauncherScript(
-  launch: DockerLaunchPlan,
+  launch: LaunchPlan,
   cwd: string,
 ): { scriptPath: string; dirPath: string } {
   const launcherDir = mkdtempSync(path.join(os.tmpdir(), 'devcon-web-launch-'));
@@ -2578,7 +2717,7 @@ ${cleanupLines}
 }
 trap cleanup EXIT
 ${preLaunchLines}cd ${shellQuote(cwd)} || exit 1
-${buildShellCommand(launch.command, launch.args)}
+${renderLaunchCommand(launch, true)}
 status=$?
 exit $status
 `;
@@ -2676,14 +2815,14 @@ function buildWebPasswordUrl(baseUrl: string, password: string): string {
 async function launchWebModeSession(
   options: CliOptions,
   cwd: string,
-  launch: DockerLaunchPlan,
+  launch: LaunchPlan,
 ): Promise<void> {
   ensureTmuxAvailable();
   const sessionName = resolveWebSessionName(options);
 
   if (options.dryRun) {
     console.log(`[dry-run] Web mode session: ${sessionName}`);
-    console.log(`[dry-run] Docker command: ${buildShellCommand(launch.command, launch.args)}`);
+    console.log(`[dry-run] ${launch.env ? 'Sandbox' : 'Docker'} command: ${renderLaunchCommand(launch, true)}`);
     if (options.webNoServer) {
       console.log('[dry-run] Web server disabled (--web-no-server).');
     } else {
@@ -3166,8 +3305,72 @@ function pruneAgentNpmCache(): void {
   }
 }
 
-function agentExecutablePath(name: string): string {
-  return path.join(AGENT_STORAGE_PATH, 'npm', 'bin', name);
+function agentStoragePath(backend: Backend): string {
+  return backend === 'macos' ? AGENT_STORAGE_PATH_MACOS : AGENT_STORAGE_PATH;
+}
+
+function agentExecutablePath(name: string, backend: Backend = 'docker'): string {
+  return path.join(agentStoragePath(backend), 'npm', 'bin', name);
+}
+
+// Installs a bundled agent's macOS build with the host's Node.js. Install
+// scripts run inside a Seatbelt sandbox that may write only to the agent store
+// and a temp directory, as the Docker backend confines them to a container.
+async function installManagedAgentMacos(name: string, dryRun: boolean): Promise<void> {
+  const packageName = AGENT_PACKAGES[name];
+  const installerUrl = AGENT_INSTALLERS[name];
+  if (!packageName && !installerUrl) {
+    throw new Error(`No managed package is configured for agent "${name}".`);
+  }
+  const source = packageName ? `${packageName}@latest` : `${name} (${installerUrl})`;
+  const storage = AGENT_STORAGE_PATH_MACOS;
+  const prefix = path.join(storage, 'npm');
+  if (dryRun) {
+    console.log(`[dry-run] Would install the macOS build of ${source} into ${storage}`);
+    return;
+  }
+  const nodeBin = path.dirname(process.execPath);
+  const npm = existsSync(path.join(nodeBin, 'npm')) ? path.join(nodeBin, 'npm') : 'npm';
+  if (packageName) {
+    const check = spawnSync(npm, ['--version'], { stdio: 'ignore' });
+    if (check.error || check.status !== 0) {
+      throw new Error('The macOS backend installs agents with npm, which was not found. Install Node.js and npm (e.g. "brew install node").');
+    }
+  }
+  mkdirSync(path.join(prefix, 'bin'), { recursive: true, mode: 0o700 });
+  const session = createSeatbeltSessionDir();
+  try {
+    const command = packageName
+      ? [npm, 'install', '-g', ...(AGENT_PACKAGES_REQUIRING_SCRIPTS.has(name) ? [] : ['--ignore-scripts']), `${packageName}@latest`]
+      : ['/bin/bash', '-c', [
+        'set -euo pipefail',
+        `staging="$(mktemp -d ${shellQuote(prefix)}/.${name}-XXXXXX)"`,
+        'trap \'rm -rf "$staging"\' EXIT',
+        `curl -fsSL ${shellQuote(installerUrl)} -o "$staging/install.sh"`,
+        'bash "$staging/install.sh" --dir "$staging/bin"',
+        `mv -f "$staging/bin/${name}" ${shellQuote(prefix)}/bin/${name}`,
+      ].join('\n')];
+    const spec = macosBaseProfileSpec(session);
+    spec.writable.push({ path: canonicalPath(storage), type: 'dir' });
+    const profile = buildSeatbeltProfile(spec);
+    const profilePath = path.join(session.dir, 'install.sb');
+    writeFileSync(profilePath, profile, 'utf8');
+    const env: Record<string, string> = {
+      PATH: [nodeBin, '/usr/bin', '/bin', '/usr/sbin', '/sbin', '/opt/homebrew/bin', '/usr/local/bin'].join(':'),
+      HOME: session.tmpDir,
+      TMPDIR: session.tmpDir,
+      NPM_CONFIG_PREFIX: prefix,
+      // Keep tarballs out of persistent storage, as the container install does.
+      NPM_CONFIG_CACHE: path.join(session.tmpDir, 'npm-cache'),
+    };
+    console.log(`Installing the macOS build of ${source} into persistent Devcon agent storage...`);
+    await runCommand(SANDBOX_EXEC_PATH, ['-f', profilePath, '-D', `${SEATBELT_TTY_PARAM}=/dev/null`, ...command], { env, cwd: session.tmpDir });
+  } finally {
+    rmSync(session.dir, { recursive: true, force: true });
+  }
+  if (!existsSync(agentExecutablePath(name, 'macos'))) {
+    throw new Error(`Agent install completed but ${agentExecutablePath(name, 'macos')} was not created.`);
+  }
 }
 
 async function installManagedAgent(name: string, image: string, dryRun: boolean): Promise<void> {
@@ -3226,6 +3429,7 @@ async function handleUpdateCommand(
   targetToolNames: string[],
   tools: ToolMap,
   dryRun: boolean,
+  backend: Backend = 'docker',
 ): Promise<void> {
   const requested = targetToolNames.length > 0 ? targetToolNames : Object.keys(tools);
   if (requested.length === 0) {
@@ -3242,8 +3446,15 @@ async function handleUpdateCommand(
     }
     if (usesManagedAgentInstall(name, tool)) {
       // A bare `devcon update` refreshes only agents already installed; naming one installs it.
-      if (targetToolNames.length === 0 && !existsSync(agentExecutablePath(name))) {
+      if (targetToolNames.length === 0 && !existsSync(agentExecutablePath(name, backend))) {
         console.log(`Skipping ${name}: not installed (run "devcon update ${name}" or launch it to install).`);
+        continue;
+      }
+      if (backend === 'macos') {
+        if (!dryRun) {
+          ensureSandboxExecAvailable();
+        }
+        await installManagedAgentMacos(name, dryRun);
         continue;
       }
       if (dryRun) {
@@ -3257,6 +3468,12 @@ async function handleUpdateCommand(
     }
     if (!tool.autoBuild) {
       console.warn(`Tool "${name}" does not have an auto-build configuration and will be skipped.`);
+      continue;
+    }
+    if (backend === 'macos') {
+      if (targetToolNames.length > 0) {
+        console.log(`Skipping ${name}: its Docker image is not used by the macOS backend.`);
+      }
       continue;
     }
     const resolvedDockerfile = path.resolve(tool.autoBuild.dockerfile);
@@ -3277,7 +3494,9 @@ async function handleUpdateCommand(
   }
 
   if (specs.size === 0) {
-    console.warn('No auto-buildable tools were selected for update.');
+    if (backend === 'docker') {
+      console.warn('No auto-buildable tools were selected for update.');
+    }
     return;
   }
 
@@ -3582,7 +3801,9 @@ function printHelp(tools: ToolMap): void {
   console.log('  devcon coord [status|messages|post|locks|unlock] [--group NAME]');
   console.log('  devcon webhub --allow <path> [--allow <path> ...] [--host 0.0.0.0] [--port 7690] [--password <pass>]\n');
   console.log('Flags:');
-  console.log('  --dry-run     Print the docker command without executing it');
+  console.log('  --dry-run     Print the docker command (or macOS sandbox profile and command) without executing it');
+  console.log('  --backend B   Isolate with "docker" (default) or "macos" (native Seatbelt sandbox); DEVCON_BACKEND=B sets the default');
+  console.log('  --keychain    macOS backend: allow access to the login keychain (off by default)');
   console.log('  --strict      Use Docker\'s stricter default sandbox profile instead of the bwrap-friendly default');
   console.log('  --home        Share your host home directory with the container (disabled by default)');
   console.log('  --no-home     Do not share your host home directory with the container');
@@ -3634,26 +3855,27 @@ function printHelp(tools: ToolMap): void {
   }
 }
 
-function appendTerminalEnvironment(dockerArgs: string[], webMode: boolean): void {
+function terminalEnvironment(webMode: boolean): Array<[string, string]> {
+  const entries: Array<[string, string]> = [];
   const hostTerm = process.env.TERM;
   if (hostTerm) {
     // Images need not contain terminfo for host-specific TERM names such as
     // xterm-kitty. Use a widely available entry for those terminals.
-    dockerArgs.push('-e', `TERM=${PORTABLE_TERMS.has(hostTerm) ? hostTerm : 'xterm-256color'}`);
+    entries.push(['TERM', PORTABLE_TERMS.has(hostTerm) ? hostTerm : 'xterm-256color']);
   }
-  for (const name of TERMINAL_COLOR_ENV) {
+  const names = webMode ? TERMINAL_COLOR_ENV : [...TERMINAL_COLOR_ENV, 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION'];
+  for (const name of names) {
     const value = process.env[name];
     if (value !== undefined) {
-      dockerArgs.push('-e', `${name}=${value}`);
+      entries.push([name, value]);
     }
   }
-  if (!webMode) {
-    for (const name of ['TERM_PROGRAM', 'TERM_PROGRAM_VERSION']) {
-      const value = process.env[name];
-      if (value !== undefined) {
-        dockerArgs.push('-e', `${name}=${value}`);
-      }
-    }
+  return entries;
+}
+
+function appendTerminalEnvironment(dockerArgs: string[], webMode: boolean): void {
+  for (const [name, value] of terminalEnvironment(webMode)) {
+    dockerArgs.push('-e', `${name}=${value}`);
   }
 }
 
@@ -3661,8 +3883,8 @@ const SSH_AGENT_CONTAINER_SOCKET = '/run/devcon/ssh-agent.sock';
 // Docker Desktop on macOS exposes the host agent through this fixed VM path.
 const DOCKER_DESKTOP_SSH_AGENT_SOCKET = '/run/host-services/ssh-auth.sock';
 
-function resolveSshAgentSocket(): string {
-  if (process.platform === 'darwin') {
+function resolveSshAgentSocket(backend: Backend = 'docker'): string {
+  if (process.platform === 'darwin' && backend === 'docker') {
     return DOCKER_DESKTOP_SSH_AGENT_SOCKET;
   }
   const socket = process.env.SSH_AUTH_SOCK;
@@ -3713,7 +3935,7 @@ function appendResourceArgs(dockerArgs: string[], options: {
   }
 }
 
-function buildDockerArgs(options: {
+interface LaunchOptions {
   cwd: string;
   toolName: string;
   tool: ToolDefinition;
@@ -3740,7 +3962,10 @@ function buildDockerArgs(options: {
   memory?: string;
   cpus?: string;
   sshAgent?: boolean;
-}): DockerLaunchPlan {
+  keychain?: boolean;
+}
+
+function buildDockerArgs(options: LaunchOptions): LaunchPlan {
   const dockerArgs: string[] = ['run', '--rm', '-it'];
   appendTerminalEnvironment(dockerArgs, options.webMode);
   const cleanupTargets: string[] = [];
@@ -3839,22 +4064,12 @@ function buildDockerArgs(options: {
     for (const blockedCommand of ['sudo', 'apt', 'apt-get']) {
       dockerArgs.push('--mount', `type=bind,source=${ENVIRONMENT_HELPER_HOST_PATH},target=/usr/local/bin/${blockedCommand},readonly`);
     }
-    dockerArgs.push('-e', `DEVCON_ENV=${ENVIRONMENT_CONTAINER_PATH}`);
-    dockerArgs.push('-e', `DEVCON_ENV_NAME=${options.environment.name}`);
-    dockerArgs.push('-e', `DEVCON_ENV_MAX_BYTES=${options.environment.maxBytes}`);
-    dockerArgs.push('-e', `VIRTUAL_ENV=${ENVIRONMENT_CONTAINER_PATH}/python`);
-    dockerArgs.push('-e', `JAVA_HOME=${ENVIRONMENT_CONTAINER_PATH}/java/current`);
-    dockerArgs.push('-e', `PIP_CACHE_DIR=${ENVIRONMENT_CONTAINER_PATH}/cache/pip`);
-    dockerArgs.push('-e', `UV_CACHE_DIR=${ENVIRONMENT_CONTAINER_PATH}/cache/uv`);
-    dockerArgs.push('-e', `GRADLE_USER_HOME=${ENVIRONMENT_CONTAINER_PATH}/gradle`);
-    dockerArgs.push('-e', `MAVEN_OPTS=-Dmaven.repo.local=${ENVIRONMENT_CONTAINER_PATH}/maven/repository`);
-    if (!options.managedAgentInstall) {
-      dockerArgs.push('-e', `NPM_CONFIG_PREFIX=${ENVIRONMENT_CONTAINER_PATH}/npm`);
+    const { variables, binDirs } = persistentEnvironmentVariables(ENVIRONMENT_CONTAINER_PATH, options.environment, Boolean(options.managedAgentInstall));
+    for (const [name, value] of variables) {
+      dockerArgs.push('-e', `${name}=${value}`);
     }
-    dockerArgs.push('-e', `CARGO_HOME=${ENVIRONMENT_CONTAINER_PATH}/cargo`);
-    dockerArgs.push('-e', `RUSTUP_HOME=${ENVIRONMENT_CONTAINER_PATH}/rustup`);
     const agentBin = options.managedAgentInstall ? `${AGENT_NPM_PREFIX}/bin:` : '';
-    dockerArgs.push('-e', `PATH=${agentBin}/usr/local/sbin:/usr/local/bin:${ENVIRONMENT_CONTAINER_PATH}/python/bin:${ENVIRONMENT_CONTAINER_PATH}/java/current/bin:${ENVIRONMENT_CONTAINER_PATH}/bin:${ENVIRONMENT_CONTAINER_PATH}/npm/bin:${ENVIRONMENT_CONTAINER_PATH}/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin`);
+    dockerArgs.push('-e', `PATH=${agentBin}/usr/local/sbin:/usr/local/bin:${binDirs.join(':')}:/usr/sbin:/usr/bin:/sbin:/bin`);
 
     environmentInstructions = buildEnvironmentAgentInstructions(options.environment, options.managedAgentInstall);
     console.log(`Persistent environment enabled: ${options.environment.name} (${formatBytes(options.environment.usedBytes)} / ${formatBytes(options.environment.maxBytes)} soft limit).`);
@@ -4157,12 +4372,536 @@ ${initScriptLines.join('\n')}
   };
 }
 
+interface SeatbeltSession {
+  // Read-only to the sandbox: profile, instructions, git config, shims.
+  dir: string;
+  // The sandbox's private, writable $TMPDIR.
+  tmpDir: string;
+  // Shims put first on PATH (devcon-env, devcon-coord, sudo, brew).
+  binDir: string;
+}
+
+function createSeatbeltSessionDir(): SeatbeltSession {
+  const dir = canonicalPath(mkdtempSync(path.join(os.tmpdir(), 'devcon-sandbox-')));
+  const tmpDir = path.join(dir, 'tmp');
+  const binDir = path.join(dir, 'bin');
+  mkdirSync(tmpDir, { mode: 0o700 });
+  mkdirSync(binDir, { mode: 0o700 });
+  return { dir, tmpDir, binDir };
+}
+
+function darwinUserDir(name: 'DARWIN_USER_TEMP_DIR' | 'DARWIN_USER_CACHE_DIR'): string | undefined {
+  if (process.platform !== 'darwin') {
+    return undefined;
+  }
+  const result = spawnSync('getconf', [name], { encoding: 'utf8' });
+  const value = result.status === 0 ? result.stdout.trim() : '';
+  return value ? canonicalPath(value) : undefined;
+}
+
+function seatbeltDir(target: string): SeatbeltPath {
+  return { path: canonicalPath(target), type: 'dir' };
+}
+
+// The profile every macOS sandbox starts from: system readable, private areas
+// hidden, writes limited to the session's temp directory, /tmp and the user
+// cache directory (which system frameworks expect to be writable).
+function seatbeltPathCovers(entry: SeatbeltPath, target: string): boolean {
+  return entry.type === 'dir'
+    ? target === entry.path || target.startsWith(`${entry.path}/`)
+    : target === entry.path;
+}
+
+// Approximates the profile's read rules for a path, for host paths devcon passes in.
+function seatbeltCanRead(spec: SeatbeltProfileSpec, target: string): boolean {
+  const under = (root: string) => target === root || target.startsWith(`${root}/`);
+  if (spec.denied.some((entry) => seatbeltPathCovers(entry, target))) {
+    return false;
+  }
+  const granted = [...spec.readable, ...spec.writable, ...spec.readableOverrides, ...spec.writableOverrides]
+    .some((entry) => seatbeltPathCovers(entry, target));
+  if (spec.privateRoots.some(under)) {
+    return [...spec.readableOverrides, ...spec.writableOverrides].some((entry) => seatbeltPathCovers(entry, target));
+  }
+  return granted || !spec.hiddenRoots.some(under);
+}
+
+function macosBaseProfileSpec(session: SeatbeltSession): SeatbeltProfileSpec {
+  const userTemp = darwinUserDir('DARWIN_USER_TEMP_DIR');
+  const userCache = darwinUserDir('DARWIN_USER_CACHE_DIR');
+  // Node.js may be installed under the home directory (nvm, fnm, asdf).
+  const nodePrefix = path.dirname(path.dirname(canonicalPath(process.execPath)));
+  const coordRoot = canonicalPath(resolveCoordRootDir());
+  return {
+    hiddenRoots: [
+      canonicalPath(os.homedir()),
+      '/Users',
+      '/Volumes',
+      // The per-user area holding $TMPDIR and other sessions' temporary files.
+      ...(userTemp ? [path.dirname(userTemp)] : []),
+    ],
+    readable: [
+      { path: session.dir, type: 'dir' },
+      // CoreFoundation reads the user's text-encoding preference at startup.
+      { path: path.join(canonicalPath(os.homedir()), '.CFUserTextEncoding'), type: 'file' },
+      seatbeltDir(nodePrefix),
+      seatbeltDir(path.dirname(ENVIRONMENT_HELPER_HOST_PATH)),
+    ],
+    writable: [
+      { path: session.tmpDir, type: 'dir' },
+      seatbeltDir('/tmp'),
+      ...(userCache ? [{ path: userCache, type: 'dir' as const }] : []),
+    ],
+    writeProtected: [],
+    // Coordination state may live under the writable /tmp; keep it out of reach.
+    privateRoots: [coordRoot],
+    readableOverrides: [],
+    writableOverrides: [],
+    denied: [],
+    unixSockets: [],
+    unixSocketDirs: [session.tmpDir],
+    keychain: false,
+  };
+}
+
+function currentTtyPath(): string {
+  if (process.platform === 'darwin' && process.stdin.isTTY) {
+    const result = spawnSync('tty', [], { stdio: ['inherit', 'pipe', 'ignore'], encoding: 'utf8' });
+    const tty = result.status === 0 ? result.stdout.trim() : '';
+    if (tty.startsWith('/dev/')) {
+      return tty;
+    }
+  }
+  return '/dev/null';
+}
+
+function ensureSandboxExecAvailable(): void {
+  if (process.platform !== 'darwin') {
+    throw new Error('The macOS backend (--backend macos) runs only on macOS. Use the default Docker backend on this host.');
+  }
+  if (!existsSync(SANDBOX_EXEC_PATH)) {
+    throw new Error(`The macOS backend needs ${SANDBOX_EXEC_PATH}, which was not found.`);
+  }
+}
+
+// Flags that configure a container have no Seatbelt equivalent. Reject the ones
+// that would silently weaken what the user asked for; note the harmless ones.
+function assertMacosBackendOptions(options: CliOptions): void {
+  const unsupported: Array<[boolean, string, string]> = [
+    [options.gpu, '--gpu', 'NVIDIA GPU passthrough is a Docker feature'],
+    [options.cgroup, '--cgroup', 'cgroups do not exist on macOS'],
+    [options.memory !== undefined, '--memory', 'Seatbelt cannot cap memory'],
+    [options.cpus !== undefined, '--cpus', 'Seatbelt cannot cap CPU usage'],
+    [options.imageOverride !== undefined, '--image', 'the macOS backend runs tools natively, not from an image'],
+    [options.strictSandbox, '--strict', 'it selects Docker seccomp/AppArmor profiles'],
+  ];
+  const rejected = unsupported.filter(([enabled]) => enabled);
+  if (rejected.length > 0) {
+    throw new Error(`Not supported with the macOS backend: ${rejected.map(([, flag, why]) => `${flag} (${why})`).join('; ')}. Use --backend docker for these.`);
+  }
+  if (options.publish.length > 0) {
+    console.warn('Ignoring --publish with the macOS backend: the sandbox shares the host network, so its ports are already host ports.');
+  }
+  if (options.forceIpv4) {
+    console.warn('Ignoring --ipv4 with the macOS backend: the sandbox shares the host network settings.');
+  }
+}
+
+// Builds the command and environment that run a tool natively under a
+// Seatbelt profile. Mirrors buildDockerArgs: same git modes, sensitive-path
+// masking, persistent environment, agent storage, coordination and
+// instructions, expressed as sandbox rules over real host paths.
+function buildSeatbeltLaunch(options: LaunchOptions): LaunchPlan {
+  const session = createSeatbeltSessionDir();
+  try {
+    return buildSeatbeltLaunchInSession(options, session);
+  } catch (error) {
+    rmSync(session.dir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+function buildSeatbeltLaunchInSession(options: LaunchOptions, session: SeatbeltSession): LaunchPlan {
+  const homeDir = os.homedir();
+  const cleanupTargets: string[] = [session.dir];
+  const spec = macosBaseProfileSpec(session);
+  const env: Record<string, string> = {};
+  const pathPrefix: string[] = [];
+  let agentBin: string | undefined;
+  const shims = new Map<string, string>();
+  const workspace = path.resolve(options.cwd);
+  // Apple's mktemp ignores $TMPDIR without a template; route it there.
+  shims.set('mktemp', MKTEMP_HELPER_HOST_PATH);
+
+  for (const [name, value] of terminalEnvironment(options.webMode)) {
+    env[name] = value;
+  }
+  for (const name of ['USER', 'LOGNAME', 'LANG', 'LC_ALL', 'LC_CTYPE', '__CF_USER_TEXT_ENCODING']) {
+    const value = process.env[name];
+    if (value !== undefined) {
+      env[name] = value;
+    }
+  }
+  env.HOME = homeDir;
+  env.SHELL = '/bin/bash';
+  env.TMPDIR = session.tmpDir;
+  env.DEVCON_BACKEND = 'macos';
+  // /usr/bin/git, clang, make, ... are xcrun shims that cache tool locations in
+  // the per-user temp area. That cache must not be writable from the sandbox
+  // (it would redirect the host's own tools), so turn it off.
+  env.xcrun_nocache = '1';
+  // Silences macOS bash 3.2's "default interactive shell is now zsh" banner.
+  env.BASH_SILENCE_DEPRECATION_WARNING = '1';
+  env.DEVCON_WORKSPACE = workspace;
+  env.DEVCON_TOOL = options.toolName;
+
+  spec.writable.push(seatbeltDir(workspace));
+  console.log(`macOS sandbox: ${workspace} is writable; the rest of your home directory is hidden.`);
+
+  if (options.sshAgent) {
+    const socket = resolveSshAgentSocket('macos');
+    spec.unixSockets.push(canonicalPath(socket));
+    env.SSH_AUTH_SOCK = socket;
+    console.log('SSH agent forwarded: the sandbox can use your loaded keys (but not read them) while it runs.');
+  }
+
+  for (const extra of options.extraMounts) {
+    const entry = seatbeltDir(extra.hostPath);
+    if (extra.readOnly) {
+      spec.readable.push(entry);
+      spec.writeProtected.push(entry);
+    } else {
+      spec.writable.push(entry);
+    }
+    const renamed = extra.mountName !== path.basename(extra.hostPath)
+      ? ` (the macOS sandbox uses host paths, so the name "${extra.mountName}" does not apply)`
+      : '';
+    console.log(`Additional ${extra.readOnly ? 'read-only ' : ''}path enabled: ${extra.hostPath}${renamed}`);
+  }
+
+  let environmentInstructions: string | undefined;
+  if (options.environment) {
+    if (!existsSync(ENVIRONMENT_HELPER_HOST_PATH)) {
+      throw new Error(`Devcon environment helper is missing at ${ENVIRONMENT_HELPER_HOST_PATH}. Reinstall Devcon.`);
+    }
+    const root = options.environment.hostPath;
+    spec.writable.push(seatbeltDir(root));
+    for (const shim of ['devcon-env', 'sudo', 'brew']) {
+      shims.set(shim, ENVIRONMENT_HELPER_HOST_PATH);
+    }
+    const { variables, binDirs } = persistentEnvironmentVariables(root, options.environment, Boolean(options.managedAgentInstall));
+    for (const [name, value] of variables) {
+      env[name] = value;
+    }
+    pathPrefix.push(...binDirs);
+    environmentInstructions = buildEnvironmentAgentInstructions(options.environment, options.managedAgentInstall, 'macos');
+    console.log(`Persistent environment enabled: ${options.environment.name} (${formatBytes(options.environment.usedBytes)} / ${formatBytes(options.environment.maxBytes)} soft limit).`);
+  }
+
+  if (options.managedAgentInstall) {
+    const prefix = path.join(AGENT_STORAGE_PATH_MACOS, 'npm');
+    spec.writable.push(seatbeltDir(AGENT_STORAGE_PATH_MACOS));
+    env.NPM_CONFIG_PREFIX = prefix;
+    env.DEVCON_AGENT_PREFIX = prefix;
+    env.NPM_CONFIG_CACHE = path.join(options.environment ? options.environment.hostPath : AGENT_STORAGE_PATH_MACOS, 'cache', 'npm');
+    agentBin = path.join(prefix, 'bin');
+  }
+
+  let coordInstructions: string | undefined;
+  if (options.coordSession) {
+    if (!existsSync(COORD_HELPER_HOST_PATH)) {
+      throw new Error(`Devcon coordination helper is missing at ${COORD_HELPER_HOST_PATH}. Reinstall Devcon.`);
+    }
+    const { groupDir, group, sessionId, workspace: coordWorkspace, label } = options.coordSession;
+    // Session records are written by the host and stay read-only, as in containers.
+    spec.readableOverrides.push(seatbeltDir(path.join(groupDir, 'sessions')));
+    for (const writableSubdir of ['status', 'board', 'locks']) {
+      spec.writableOverrides.push(seatbeltDir(path.join(groupDir, writableSubdir)));
+    }
+    shims.set('devcon-coord', COORD_HELPER_HOST_PATH);
+    Object.assign(env, {
+      DEVCON_COORD_DIR: groupDir,
+      DEVCON_COORD_GROUP: group,
+      DEVCON_SESSION_ID: sessionId,
+      DEVCON_COORD_WORKSPACE: coordWorkspace,
+    });
+    if (label) {
+      env.DEVCON_SESSION_LABEL = label;
+    }
+    coordInstructions = buildCoordAgentInstructions(options.coordSession);
+    console.log(`Peer coordination enabled: group "${group}", session "${sessionId}"${label ? ` (label: ${label})` : ''}.`);
+  }
+
+  const shareHome = options.shareHome;
+  const homeReadOnly = shareHome ? (options.tool.homeReadOnly ?? HOME_READONLY_DEFAULT) : false;
+  if (shareHome) {
+    (homeReadOnly ? spec.readable : spec.writable).push(seatbeltDir(homeDir));
+    console.log(`Home directory shared ${homeReadOnly ? 'read-only' : 'read/write'} with the sandbox.`);
+  }
+  const writablePaths = options.tool.writablePaths ?? [];
+  if (writablePaths.length > 0 && (!shareHome || homeReadOnly)) {
+    for (const rawPath of writablePaths) {
+      const resolved = resolveUserPath(rawPath, homeDir);
+      ensurePathWithinHome(resolved, homeDir);
+      const type = ensureWritablePath(resolved);
+      spec.writable.push({ path: canonicalPath(resolved), type });
+    }
+  }
+
+  // Seatbelt cannot overlay one directory onto another, so only harnesses that
+  // discover ~/.agents/skills natively share it under this backend.
+  let sharedSkillsPath: string | undefined;
+  if (SHARED_SKILL_TOOL_NAMES.has(options.toolName)) {
+    if (NATIVE_SKILLS_RELATIVE_PATHS[options.toolName]) {
+      console.log(`Shared skills: ${options.toolName} keeps its own global skills directory under the macOS backend.`);
+    } else {
+      sharedSkillsPath = ensureSharedSkillsDirectory(homeDir);
+      spec.writable.push(seatbeltDir(sharedSkillsPath));
+      env.DEVCON_SKILLS_DIR = sharedSkillsPath;
+      const legacySkillsPath = LEGACY_SKILLS_RELATIVE_PATHS[options.toolName]
+        ? path.join(homeDir, LEGACY_SKILLS_RELATIVE_PATHS[options.toolName])
+        : undefined;
+      if (legacySkillsPath && existsSync(legacySkillsPath) && detectPathType(legacySkillsPath) === 'dir' && readdirSync(legacySkillsPath).length > 0) {
+        console.warn(`Legacy global skills at ${legacySkillsPath} remain visible under the macOS backend; move them to ${sharedSkillsPath}.`);
+      }
+    }
+  }
+
+  if (options.keychain) {
+    spec.keychain = true;
+    spec.writable.push(seatbeltDir(path.join(homeDir, 'Library', 'Keychains')));
+    console.warn('Keychain access enabled: the sandbox can use login keychain items that your keychain\'s access controls allow, including other tools\' saved tokens.');
+  }
+
+  const agentInstructions = [
+    buildMacosSandboxAgentInstructions(workspace, session.tmpDir),
+    sharedSkillsPath ? buildSharedSkillsAgentInstructions(sharedSkillsPath) : undefined,
+    environmentInstructions,
+    coordInstructions,
+  ].filter((instructions): instructions is string => Boolean(instructions)).join('\n\n');
+  const agentInstructionPath = path.join(session.dir, 'AGENT_ENVIRONMENT.md');
+  writeFileSync(agentInstructionPath, `${agentInstructions}\n`, 'utf8');
+  env.DEVCON_AGENT_INSTRUCTIONS = agentInstructionPath;
+  if (environmentInstructions) {
+    env.DEVCON_ENV_INSTRUCTIONS = agentInstructionPath;
+  }
+  if (options.toolName === 'agy') {
+    console.log('Note: Antigravity reads Devcon\'s instructions from a rules file that the macOS backend cannot overlay; they are available at $DEVCON_AGENT_INSTRUCTIONS.');
+  }
+  if (options.toolName === 'opencode') {
+    env.OPENCODE_CONFIG_CONTENT = buildOpenCodeRuntimeConfig(agentInstructionPath);
+  }
+
+  // Git. Seatbelt can deny access but cannot substitute an empty placeholder
+  // file, and git refuses to run when it cannot read .git/config. The repository
+  // config therefore stays readable (never writable) in the read-only and local
+  // modes; everything else follows the container's masking rules.
+  const requestedGitExposure: GitExposure = options.allowGit
+    ? 'writable'
+    : options.localGit
+      ? 'local'
+      : options.tempGit || options.hideGit
+        ? 'none'
+        : 'readonly';
+  const scanTargets = [
+    { label: 'workspace', hostPath: workspace },
+    ...options.extraMounts.map((extra, index) => ({ label: `mount ${index + 1}`, hostPath: extra.hostPath })),
+  ].map((target) => ({
+    ...target,
+    gitExposure: (requestedGitExposure === 'readonly' || requestedGitExposure === 'local')
+      && !hasStandardGitDirectory(target.hostPath)
+      ? 'none' as GitExposure
+      : requestedGitExposure,
+  }));
+
+  let readOnlyRepos = 0;
+  let gitConfigReadable = false;
+  for (const target of scanTargets) {
+    if (target.gitExposure === 'readonly') {
+      spec.writeProtected.push(seatbeltDir(path.join(target.hostPath, '.git')));
+      readOnlyRepos += 1;
+    }
+    const scanStart = Date.now();
+    console.log(`Scanning ${target.label} for sensitive paths...`);
+    const discovered = dedupeSensitivePaths(discoverSensitivePaths(target.hostPath, target.hostPath, { gitExposure: target.gitExposure }));
+    console.log(`Found ${discovered.length} sensitive path(s) to mask in ${target.label} (in ${Date.now() - scanStart}ms)`);
+    for (const sensitive of discovered) {
+      const relative = toPosixPath(path.relative(target.hostPath, sensitive.hostPath));
+      if ((target.gitExposure === 'readonly' || target.gitExposure === 'local')
+        && (relative === '.git/config' || relative === '.git/config.worktree')) {
+        spec.writeProtected.push({ path: canonicalPath(sensitive.hostPath), type: sensitive.type });
+        gitConfigReadable = true;
+        continue;
+      }
+      // Seatbelt matches resolved paths: deny the entry itself and, when it is
+      // a symlink into the scanned tree, its target too.
+      const entryPath = path.join(canonicalPath(path.dirname(sensitive.hostPath)), path.basename(sensitive.hostPath));
+      spec.denied.push({ path: entryPath, type: sensitive.type });
+      const resolvedTarget = canonicalPath(sensitive.hostPath);
+      const scanRoot = canonicalPath(target.hostPath);
+      if (resolvedTarget !== entryPath && resolvedTarget.startsWith(`${scanRoot}${path.sep}`)) {
+        spec.denied.push({ path: resolvedTarget, type: sensitive.type });
+      }
+    }
+  }
+  if (readOnlyRepos > 0) {
+    env.GIT_OPTIONAL_LOCKS = '0';
+    console.log(`Read-only git history enabled for ${readOnlyRepos} workspace path(s); private local metadata remains masked.`);
+  }
+  if (gitConfigReadable) {
+    console.log('Note: under the macOS sandbox .git/config stays readable (not writable) because git cannot run without it; credentials embedded in remote URLs would be visible. Use --no-git to hide .git entirely.');
+  }
+
+  const initScriptLines: string[] = [];
+  let tempGitDir: string | undefined;
+  if (options.tempGit) {
+    const temp = prepareTempGitRepo(workspace);
+    tempGitDir = temp.hostDir;
+    cleanupTargets.push(temp.hostDir);
+    spec.writable.push(seatbeltDir(temp.hostDir));
+    env.GIT_DIR = temp.hostDir;
+    env.GIT_WORK_TREE = workspace;
+    console.log('Temporary git repo enabled: host .git remains masked.');
+    initScriptLines.push(
+      'if ! git rev-parse --verify HEAD >/dev/null 2>&1; then',
+      '  git add -A >/dev/null 2>&1 || true',
+      '  git commit -m "devcon baseline" >/dev/null 2>&1 || true',
+      'fi',
+    );
+  }
+
+  if (!options.hideGit) {
+    const gitCfgPath = path.join(session.dir, 'gitconfig');
+    writeFileSync(gitCfgPath, '[user]\n\tname = devcon-bot\n\temail = devcon@example.com\n[credential]\n\thelper =\n', 'utf8');
+    env.GIT_CONFIG_GLOBAL = gitCfgPath;
+    env.GIT_CONFIG_NOSYSTEM = '1';
+    env.GIT_TERMINAL_PROMPT = '0';
+    if (options.allowGit) {
+      console.log('Writable git access enabled with sandboxed global identity (devcon-bot).');
+    } else if (options.localGit) {
+      console.log('Local writable git enabled; repository config is read-only and credentials and hooks remain masked.');
+    }
+  }
+
+  for (const [key, value] of Object.entries(options.tool.env ?? {})) {
+    env[key] = value;
+  }
+  const passedEnv = [...new Set(options.passEnv ?? [])];
+  const presentEnv = passedEnv.filter((name) => process.env[name] !== undefined);
+  const missingEnv = passedEnv.filter((name) => process.env[name] === undefined);
+  if (presentEnv.length > 0) {
+    console.log(`Passing host environment variable(s): ${presentEnv.join(', ')}`);
+  }
+  if (missingEnv.length > 0) {
+    console.warn(`Not set on the host, so not passed: ${missingEnv.join(', ')}`);
+  }
+
+  for (const [name, target] of shims) {
+    symlinkSync(target, path.join(session.binDir, name));
+  }
+  // Drop host PATH entries the sandbox hides (e.g. ~/miniconda3/bin): tools
+  // that probe PATH, such as uv's interpreter discovery, fail on them noisily.
+  const hostPath = (process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin').split(':')
+    .filter((entry) => entry && path.isAbsolute(entry) && seatbeltCanRead(spec, canonicalPath(entry)));
+  env.PATH = [...new Set([
+    ...(agentBin ? [agentBin] : []),
+    ...(shims.size > 0 ? [session.binDir] : []),
+    ...pathPrefix,
+    path.dirname(process.execPath),
+    ...hostPath,
+  ])].join(':');
+
+  const toolCommand = options.tool.command ?? [];
+  const injectedArgs: string[] = [];
+  if (toolCommand.length > 0) {
+    if (options.toolName === 'pi' || options.toolName === 'claude') {
+      injectedArgs.push('--append-system-prompt', agentInstructions);
+    } else if (options.toolName === 'codex') {
+      injectedArgs.push('-c', `developer_instructions=${JSON.stringify(agentInstructions)}`);
+    }
+  }
+  let commandArgs = toolCommand.length > 0
+    ? [toolCommand[0], ...injectedArgs, ...toolCommand.slice(1), ...options.toolArgs]
+    : [...options.toolArgs];
+  if (commandArgs.length === 0) {
+    // Without --norc bash would report the unreadable ~/.bashrc.
+    commandArgs = ['/bin/bash', '--noprofile', '--norc'];
+  }
+  if (initScriptLines.length > 0) {
+    const initScriptPath = path.join(session.dir, 'init.sh');
+    writeFileSync(initScriptPath, `#!/bin/bash\nset -e\n${initScriptLines.join('\n')}\n`, { encoding: 'utf8', mode: 0o755 });
+    commandArgs = ['/bin/bash', '--noprofile', '--norc', '-c', `source ${shellQuote(initScriptPath)} && exec ${commandArgs.map(shellQuote).join(' ')}`];
+  }
+
+  const profile = buildSeatbeltProfile(spec);
+  const profilePath = path.join(session.dir, 'profile.sb');
+  writeFileSync(profilePath, profile, 'utf8');
+  const args = ['-f', profilePath, '-D', `${SEATBELT_TTY_PARAM}=${currentTtyPath()}`, ...commandArgs];
+
+  const cleanup = (): void => {
+    if (options.coordSession && !options.dryRun) {
+      cleanupCoordSessionFiles(options.coordSession.groupDir, options.coordSession.sessionId);
+    }
+    for (const target of cleanupTargets) {
+      try {
+        rmSync(target, { recursive: true, force: true });
+      } catch (error) {
+        console.warn('Failed to clean temporary artifact', target, error);
+      }
+    }
+  };
+
+  return {
+    command: SANDBOX_EXEC_PATH,
+    args,
+    env,
+    passEnv: presentEnv,
+    ttyArgIndex: 3,
+    profile,
+    cleanup,
+    cleanupTargets: [...cleanupTargets],
+    tempGitDir,
+    coordSession: options.coordSession,
+  };
+}
+
+// Renders a launch plan as one shell command (for --dry-run and the web-mode
+// launcher). For a macOS plan, `env -i` reproduces the sandbox's clean
+// environment and pass-env variables are read from the shell by name, so their
+// values never appear in the command.
+function renderLaunchCommand(plan: LaunchPlan, ttyFromShell = false): string {
+  if (!plan.env) {
+    return buildShellCommand(plan.command, plan.args);
+  }
+  const words = [
+    '/usr/bin/env', '-i',
+    ...Object.entries(plan.env).map(([name, value]) => shellQuote(`${name}=${value}`)),
+    ...(plan.passEnv ?? []).map((name) => `\${${name}+"${name}=$${name}"}`),
+    shellQuote(plan.command),
+    ...plan.args.map((arg, index) => (ttyFromShell && index === plan.ttyArgIndex
+      ? `"${SEATBELT_TTY_PARAM}=$(tty 2>/dev/null | grep '^/dev/' || echo /dev/null)"`
+      : shellQuote(arg))),
+  ];
+  return words.join(' ');
+}
+
+function launchEnvironment(plan: LaunchPlan): NodeJS.ProcessEnv | undefined {
+  if (!plan.env) {
+    return undefined;
+  }
+  const env: NodeJS.ProcessEnv = { ...plan.env };
+  for (const name of plan.passEnv ?? []) {
+    env[name] = process.env[name];
+  }
+  return env;
+}
+
 function readPackageVersion(): string {
   const pkg = JSON.parse(readFileSync(path.resolve(__dirname, '..', 'package.json'), 'utf8'));
   return String(pkg.version);
 }
 
-function handleDoctorCommand(args: string[], cwd: string): void {
+function handleDoctorCommand(args: string[], cwd: string, backend: Backend = 'docker'): void {
   if (args.length > 0) {
     throw new Error('Usage: devcon doctor');
   }
@@ -4175,9 +4914,26 @@ function handleDoctorCommand(args: string[], cwd: string): void {
   };
 
   report(true, 'devcon', `${readPackageVersion()} (${path.resolve(__dirname, '..')})`);
-  const info = spawnSync('docker', ['info', '--format', '{{.ServerVersion}} cgroup v{{.CgroupVersion}}'], { encoding: 'utf8' });
-  const dockerOk = info.status === 0;
-  report(dockerOk, 'docker', dockerOk ? info.stdout.trim() : (info.stderr || 'docker not found').trim().split('\n')[0]);
+  report(true, 'backend', backend === 'macos' ? 'macos (Seatbelt sandbox)' : 'docker');
+  if (backend === 'macos') {
+    try {
+      ensureSandboxExecAvailable();
+      report(true, 'sandbox-exec', SANDBOX_EXEC_PATH);
+    } catch (error) {
+      report(false, 'sandbox-exec', error instanceof Error ? error.message : String(error));
+    }
+    const npm = spawnSync('npm', ['--version'], { encoding: 'utf8' });
+    report(npm.status === 0 || 'warn', 'npm', npm.status === 0
+      ? `${npm.stdout.trim()} (node ${process.version})`
+      : 'not found; bundled agents are installed with npm');
+  }
+  const info = backend === 'docker'
+    ? spawnSync('docker', ['info', '--format', '{{.ServerVersion}} cgroup v{{.CgroupVersion}}'], { encoding: 'utf8' })
+    : undefined;
+  const dockerOk = info?.status === 0;
+  if (info) {
+    report(dockerOk, 'docker', dockerOk ? info.stdout.trim() : (info.stderr || 'docker not found').trim().split('\n')[0]);
+  }
   if (dockerOk) {
     const image = spawnSync('docker', ['image', 'inspect', '--format', '{{.Created}}', DEFAULT_IMAGE_TAG], { encoding: 'utf8' });
     report(image.status === 0 || 'warn', 'image', image.status === 0
@@ -4185,7 +4941,7 @@ function handleDoctorCommand(args: string[], cwd: string): void {
       : `${DEFAULT_IMAGE_TAG} missing; it is built on first launch`);
   }
   try {
-    report(true, 'ssh agent', `${resolveSshAgentSocket()} (usable with --ssh-agent)`);
+    report(true, 'ssh agent', `${resolveSshAgentSocket(backend)} (usable with --ssh-agent)`);
   } catch (error) {
     report('warn', 'ssh agent', error instanceof Error ? error.message.replace(/^--ssh-agent[: ]*/, '') : String(error));
   }
@@ -4244,7 +5000,7 @@ async function main(): Promise<void> {
         await handleUpgradeCommand(cliOptions.toolArgs, cliOptions.dryRun);
         return;
       case 'update':
-        await handleUpdateCommand(cliOptions.toolArgs, tools, cliOptions.dryRun);
+        await handleUpdateCommand(cliOptions.toolArgs, tools, cliOptions.dryRun, cliOptions.backend);
         return;
       case 'rebuild':
         await handleRebuildCommand(cliOptions.toolArgs, tools, cliOptions.dryRun);
@@ -4262,7 +5018,7 @@ async function main(): Promise<void> {
         handleSkipScanCommand(cliOptions.toolArgs);
         return;
       case 'doctor':
-        handleDoctorCommand(cliOptions.toolArgs, cwd);
+        handleDoctorCommand(cliOptions.toolArgs, cwd, cliOptions.backend);
         return;
       case 'webhub':
         await handleWebhubCommand(cliOptions.toolArgs, cwd, cliOptions.dryRun, Object.keys(tools));
@@ -4297,6 +5053,18 @@ async function main(): Promise<void> {
     throw new Error('--label requires --coord (or DEVCON_COORD).');
   }
 
+  const backend = options.backend;
+  if (backend === 'macos') {
+    assertMacosBackendOptions(options);
+    if (!options.dryRun) {
+      ensureSandboxExecAvailable();
+    } else if (process.platform !== 'darwin') {
+      console.warn('Note: the macOS backend runs only on macOS; this dry run just shows what it would do.');
+    }
+  } else if (options.keychain) {
+    throw new Error('--keychain applies only to the macOS backend (--backend macos).');
+  }
+
   const extraMounts = resolveExtraMounts(options.mountPaths, cwd);
   const isShell = toolName === 'run';
   let tool: ToolDefinition;
@@ -4305,7 +5073,10 @@ async function main(): Promise<void> {
     const image = options.imageOverride ?? DEFAULT_IMAGE_TAG;
     tool = {
       image,
-      command: options.toolArgs.length === 0 ? ['/bin/bash'] : [],
+      // Under the macOS backend bash would report the unreadable ~/.bashrc.
+      command: options.toolArgs.length === 0
+        ? (options.backend === 'macos' ? ['/bin/bash', '--noprofile', '--norc'] : ['/bin/bash'])
+        : [],
       description: 'Interactive shell',
     };
     autoBuild = image === DEFAULT_IMAGE_TAG ? DEFAULT_AUTO_BUILD : undefined;
@@ -4321,27 +5092,40 @@ async function main(): Promise<void> {
     autoBuild = options.imageOverride ? undefined : tool.autoBuild;
   }
 
-  ensureDockerAvailable();
-  if (options.gpu && !options.dryRun) {
-    ensureNvidiaGpuSupport();
-  }
-  if (options.cgroup && !options.dryRun) {
-    ensureCgroupDelegationSupported();
+  if (backend === 'docker') {
+    ensureDockerAvailable();
+    if (options.gpu && !options.dryRun) {
+      ensureNvidiaGpuSupport();
+    }
+    if (options.cgroup && !options.dryRun) {
+      ensureCgroupDelegationSupported();
+    }
   }
 
-  const persistentEnvironment = resolvePersistentEnvironment(cwd, options.environmentName, options.disableEnvironment, options.dryRun);
-
-  if (!isShell) {
-    console.log(`Preparing to launch tool "${toolName}" using image "${tool.image}"...`);
-  }
+  const persistentEnvironment = resolvePersistentEnvironment(cwd, options.environmentName, options.disableEnvironment, options.dryRun, backend);
 
   const image = options.imageOverride ?? tool.image;
-  await ensureImageAvailable(image, autoBuild);
   const managedAgentInstall = !isShell && !options.imageOverride && usesManagedAgentInstall(toolName, tool);
-  if (managedAgentInstall && !existsSync(agentExecutablePath(toolName))) {
-    await installManagedAgent(toolName, image, options.dryRun);
+  let networkHost: boolean;
+  if (backend === 'macos') {
+    if (!isShell) {
+      console.log(`Preparing to launch tool "${toolName}" in a macOS sandbox...`);
+    }
+    if (managedAgentInstall && !existsSync(agentExecutablePath(toolName, 'macos'))) {
+      await installManagedAgentMacos(toolName, options.dryRun);
+    }
+    // The sandbox shares the host network stack.
+    networkHost = true;
+  } else {
+    if (!isShell) {
+      console.log(`Preparing to launch tool "${toolName}" using image "${tool.image}"...`);
+    }
+    await ensureImageAvailable(image, autoBuild);
+    if (managedAgentInstall && !existsSync(agentExecutablePath(toolName))) {
+      await installManagedAgent(toolName, image, options.dryRun);
+    }
+    networkHost = await maybeEnableHostNetwork(image, options.networkHost, options.dryRun);
   }
-  const networkHost = await maybeEnableHostNetwork(image, options.networkHost, options.dryRun);
   const coordSession = options.coordGroup
     ? registerCoordSession({
       group: options.coordGroup,
@@ -4356,7 +5140,7 @@ async function main(): Promise<void> {
     })
     : undefined;
 
-  const launch = buildDockerArgs({
+  const launch = (backend === 'macos' ? buildSeatbeltLaunch : buildDockerArgs)({
     webMode: options.webMode,
     cwd,
     toolName: toolName,
@@ -4383,6 +5167,7 @@ async function main(): Promise<void> {
     memory: options.memory,
     cpus: options.cpus,
     sshAgent: options.sshAgent,
+    keychain: options.keychain,
   });
 
   if (options.webMode) {
@@ -4397,12 +5182,17 @@ async function main(): Promise<void> {
   }
 
   if (options.dryRun) {
-    console.log([launch.command, ...launch.args].join(' '));
+    if (launch.profile) {
+      console.log(`Seatbelt profile:\n${launch.profile}`);
+      console.log(renderLaunchCommand(launch));
+    } else {
+      console.log([launch.command, ...launch.args].join(' '));
+    }
     launch.cleanup();
     return;
   }
 
-  const child = spawn(launch.command, launch.args, { stdio: 'inherit' });
+  const child = spawn(launch.command, launch.args, { stdio: 'inherit', env: launchEnvironment(launch) });
   child.once('spawn', () => tryRecordStartupCommand(cwd, argv));
   const terminate = (): void => {
     child.kill('SIGINT');
@@ -4426,7 +5216,7 @@ async function main(): Promise<void> {
 
   child.on('error', (error) => {
     launch.cleanup();
-    console.error('Failed to start docker:', error instanceof Error ? error.message : error);
+    console.error(`Failed to start ${backend === 'macos' ? 'the macOS sandbox' : 'docker'}:`, error instanceof Error ? error.message : error);
     process.exit(1);
   });
 }

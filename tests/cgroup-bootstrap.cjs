@@ -20,6 +20,8 @@ try {
   fs.writeFileSync(path.join(temp, 'mount'), '#!/bin/sh\nprintf "%s\\n" "$*" > "$MOUNT_ARGS_FILE"\nexit 1\n', { mode: 0o755 });
   fs.writeFileSync(path.join(temp, 'cat'), '#!/bin/sh\nif [ "$1" = /proc/self/cgroup ]; then echo "0::/"; else exec /bin/cat "$@"; fi\n', { mode: 0o755 });
   fs.writeFileSync(path.join(temp, 'awk'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  // setpriv is Linux-only; the script only checks that it exists before failing at the mount.
+  fs.writeFileSync(path.join(temp, 'setpriv'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   const mountArgs = path.join(temp, 'mount-args');
   const marker = path.join(temp, 'agent-started');
   const result = spawnSync('/bin/sh', [scriptFile, '/usr/bin/touch', marker], {

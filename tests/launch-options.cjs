@@ -4,7 +4,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
-const root = fs.mkdtempSync(path.join(os.tmpdir(), 'devcon-launch-options-test-'));
+// Resolve symlinks (macOS: /var -> /private/var) so paths match what devcon sees as its cwd.
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'devcon-launch-options-test-')));
 const home = path.join(root, 'home');
 const workspace = path.join(home, 'work', 'project');
 const shared = path.join(home, 'work', 'shared-data');
@@ -66,8 +67,37 @@ try {
     assert.ok(!env.includes('DEVCON_TEST_UNSET'));
     assert.ok(env.includes('SSH_AUTH_SOCK=/run/devcon/ssh-agent.sock'));
     const mounts = flagValues(args, '--mount');
-    assert.ok(mounts.includes(`type=bind,source=${agentSocket},target=/run/devcon/ssh-agent.sock`));
+    // On macOS the Docker backend forwards Docker Desktop's fixed agent socket instead.
+    const expectedSocket = process.platform === 'darwin' ? '/run/host-services/ssh-auth.sock' : agentSocket;
+    assert.ok(mounts.includes(`type=bind,source=${expectedSocket},target=/run/devcon/ssh-agent.sock`));
     assert.ok(mounts.includes(`type=bind,source=${shared},target=/workspace/data,readonly`));
+  }
+
+  // The persistent environment redirects common installers into itself, but
+  // leaves the XDG data/config directories (agent logins) alone.
+  {
+    const args = dockerRunArgs(devcon(['--dry-run', 'run']));
+    const env = flagValues(args, '-e');
+    for (const expected of [
+      'VIRTUAL_ENV=/opt/devcon/env/python',
+      'UV_PYTHON_INSTALL_DIR=/opt/devcon/env/uv/python',
+      'UV_TOOL_BIN_DIR=/opt/devcon/env/bin',
+      'UV_UNMANAGED_INSTALL=/opt/devcon/env/bin',
+      'INSTALLER_NO_MODIFY_PATH=1',
+      'PIPX_HOME=/opt/devcon/env/pipx',
+      'GOPATH=/opt/devcon/env/go',
+      'GOBIN=/opt/devcon/env/bin',
+      'BUN_INSTALL=/opt/devcon/env/bun',
+      'NVM_DIR=/opt/devcon/env/nvm',
+      'SDKMAN_DIR=/opt/devcon/env/sdkman',
+      'CARGO_HOME=/opt/devcon/env/cargo',
+      'NPM_CONFIG_PREFIX=/opt/devcon/env/npm',
+    ]) {
+      assert.ok(env.includes(expected), `missing ${expected}`);
+    }
+    assert.ok(!env.some((entry) => /^XDG_(DATA|CONFIG|STATE|CACHE)_HOME=/.test(entry)));
+    const pathEntry = env.find((entry) => entry.startsWith('PATH='));
+    assert.ok(pathEntry.includes('/opt/devcon/env/bun/bin') && pathEntry.includes('/opt/devcon/env/bin'));
   }
 
   // Invalid values fail before anything launches.
@@ -85,8 +115,8 @@ try {
     assert.match(result.stderr, message);
   }
 
-  // SSH agent forwarding needs an agent.
-  {
+  // SSH agent forwarding needs an agent (Linux only: on macOS Docker Desktop provides it).
+  if (process.platform !== 'darwin') {
     const result = devcon(['--dry-run', '--no-env', '--ssh-agent', 'run'], { SSH_AUTH_SOCK: '' });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /SSH_AUTH_SOCK is not set/);

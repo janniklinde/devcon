@@ -1,0 +1,19 @@
+#!/bin/sh
+# mktemp for the macOS sandbox. Apple's mktemp ignores $TMPDIR when no
+# template is given and uses the per-user temp folder, which the sandbox
+# cannot write to. Without a template, build one under $TMPDIR; with a
+# template (or any option this does not know), defer to the real mktemp.
+dir= quiet= unsafe= prefix=tmp
+while getopts ':dqut:' opt; do
+  case "$opt" in
+    d) dir=-d ;;
+    q) quiet=-q ;;
+    u) unsafe=-u ;;
+    t) prefix="$OPTARG" ;;
+    *) exec /usr/bin/mktemp "$@" ;;
+  esac
+done
+if [ "$#" -ge "$OPTIND" ]; then
+  exec /usr/bin/mktemp "$@"
+fi
+exec /usr/bin/mktemp $dir $quiet $unsafe "${TMPDIR:-/tmp}/$prefix.XXXXXXXXXX"
