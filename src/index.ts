@@ -330,7 +330,7 @@ function buildEnvironmentAgentInstructions(environment: PersistentEnvironment, m
     `The active environment is "${environment.name}" at ${ENVIRONMENT_CONTAINER_PATH}.`,
     'Before installing any runtime or dependency, run `devcon-env info` and follow its installation contract.',
     'Do not repeatedly try sudo, apt, apt-get, or system pip; they are intentionally unavailable.',
-    'Use `devcon-env python ensure` before pip installs and `devcon-env java ensure 21` (or another major) for a JDK.',
+    'Use `devcon-env python ensure` before pip installs.',
     `Install standalone tools under ${ENVIRONMENT_CONTAINER_PATH}/bin. Content there persists across sessions and counts toward a soft size budget.`,
     managedAgentInstall ? `The bundled agent CLI uses a shared prefix at ${AGENT_NPM_PREFIX}; upgrading that CLI there persists across workspaces.` : undefined,
   ].filter((line): line is string => Boolean(line)).join('\n');
@@ -1042,7 +1042,7 @@ function materializeEnvironment(record: EnvironmentRecord): { hostPath: string }
   const hostPath = environmentPath(record.id);
   mkdirSync(hostPath, { recursive: true, mode: 0o700 });
   chmodSync(hostPath, 0o700);
-  for (const relative of ['bin', 'cache', 'java', 'npm', 'cargo', 'rustup', 'maven', 'gradle']) {
+  for (const relative of ['bin', 'cache', 'npm', 'cargo', 'rustup', 'maven', 'gradle']) {
     mkdirSync(path.join(hostPath, relative), { recursive: true });
   }
   return { hostPath };
@@ -3881,7 +3881,6 @@ function buildDockerArgs(options: {
     dockerArgs.push('-e', `DEVCON_ENV_NAME=${options.environment.name}`);
     dockerArgs.push('-e', `DEVCON_ENV_MAX_BYTES=${options.environment.maxBytes}`);
     dockerArgs.push('-e', `VIRTUAL_ENV=${ENVIRONMENT_CONTAINER_PATH}/python`);
-    dockerArgs.push('-e', `JAVA_HOME=${ENVIRONMENT_CONTAINER_PATH}/java/current`);
     dockerArgs.push('-e', `PIP_CACHE_DIR=${ENVIRONMENT_CONTAINER_PATH}/cache/pip`);
     dockerArgs.push('-e', `UV_CACHE_DIR=${ENVIRONMENT_CONTAINER_PATH}/cache/uv`);
     dockerArgs.push('-e', `GRADLE_USER_HOME=${ENVIRONMENT_CONTAINER_PATH}/gradle`);
@@ -3892,7 +3891,7 @@ function buildDockerArgs(options: {
     dockerArgs.push('-e', `CARGO_HOME=${ENVIRONMENT_CONTAINER_PATH}/cargo`);
     dockerArgs.push('-e', `RUSTUP_HOME=${ENVIRONMENT_CONTAINER_PATH}/rustup`);
     const agentBin = options.managedAgentInstall ? `${AGENT_NPM_PREFIX}/bin:` : '';
-    dockerArgs.push('-e', `PATH=${agentBin}/usr/local/sbin:/usr/local/bin:${ENVIRONMENT_CONTAINER_PATH}/python/bin:${ENVIRONMENT_CONTAINER_PATH}/java/current/bin:${ENVIRONMENT_CONTAINER_PATH}/bin:${ENVIRONMENT_CONTAINER_PATH}/npm/bin:${ENVIRONMENT_CONTAINER_PATH}/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin`);
+    dockerArgs.push('-e', `PATH=${agentBin}/usr/local/sbin:/usr/local/bin:${ENVIRONMENT_CONTAINER_PATH}/python/bin:${ENVIRONMENT_CONTAINER_PATH}/bin:${ENVIRONMENT_CONTAINER_PATH}/npm/bin:${ENVIRONMENT_CONTAINER_PATH}/cargo/bin:/usr/sbin:/usr/bin:/sbin:/bin`);
 
     environmentInstructions = buildEnvironmentAgentInstructions(options.environment, options.managedAgentInstall);
     console.log(`Persistent environment enabled: ${options.environment.name} (${formatBytes(options.environment.usedBytes)} / ${formatBytes(options.environment.maxBytes)} soft limit).`);

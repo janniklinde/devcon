@@ -1077,14 +1077,13 @@ function buildRemoteSandboxSetupScript(
     '    -e DEVCON_ENV=/opt/devcon/env \\',
     `    -e DEVCON_ENV_NAME=${shellQuote(`remote-${profile.name}`)} \\`,
     '    -e VIRTUAL_ENV=/opt/devcon/env/python \\',
-    '    -e JAVA_HOME=/opt/devcon/env/java/current \\',
     '    -e PIP_CACHE_DIR=/opt/devcon/env/cache/pip \\',
     '    -e UV_CACHE_DIR=/opt/devcon/env/cache/uv \\',
     '    -e GRADLE_USER_HOME=/opt/devcon/env/gradle \\',
     '    -e MAVEN_OPTS=-Dmaven.repo.local=/opt/devcon/env/maven/repository \\',
     '    -e CARGO_HOME=/opt/devcon/env/cargo \\',
     '    -e RUSTUP_HOME=/opt/devcon/env/rustup \\',
-    '    -e PATH=/opt/devcon/env/python/bin:/opt/devcon/env/java/current/bin:/opt/devcon/env/bin:/opt/devcon/env/npm/bin:/opt/devcon/env/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\',
+    '    -e PATH=/opt/devcon/env/python/bin:/opt/devcon/env/bin:/opt/devcon/env/npm/bin:/opt/devcon/env/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\',
   ];
 
   const setupLines: string[] = [

@@ -12,7 +12,7 @@
 - Optionally enable cooperative peer coordination (`--coord[=GROUP]`) so concurrent agent containers can inspect active peer sessions, share status notes/messages, and claim advisory resource locks before running heavy experiments.
 - Keep the host home directory private by default. Opt in with `--home` or `DEVCON_SHARE_HOME=1`, or whitelist individual directories via `writablePaths` so credentials like `~/.codex` can still be shared.
 - Share global agent skills across all bundled harnesses through the host's `~/.agents/skills` directory, without requiring the persistent development environment.
-- Automatically attach a persistent, non-root development environment to each workspace so agents can retain Python environments, JDKs, user binaries, and build caches without retaining the container root filesystem.
+- Automatically attach a persistent, non-root development environment to each workspace so agents can retain Python environments, user binaries, and build caches without retaining the container root filesystem.
 - Hide `.env*`, `.git-credentials`, and private local Git metadata. A standard repository's `.git` is exposed read-only by default for history/status/diff inspection, with local config, hooks, reflogs, submodule metadata, and linked-worktree metadata masked.
 - Detect when the default `devcon:latest` docker image is missing and (after a `y` confirmation) build it automatically from `docker/devcon/Dockerfile`.
 - Provide a simple tool registry (`codex`, `claude`, `opencode`, `pi`, `agy` by default) allowing you to define which Docker image and command should run for each agent.
@@ -393,7 +393,7 @@ devcon codex -- --dry-run "my prompt"
 
 Devcon automatically creates one persistent environment for each workspace on its first tool launch. The container itself remains disposable; the dedicated environment directory under `~/.local/share/devcon/environments/` persists. Workspace-to-environment assignments are stored in `~/.config/devcon/environments.json`.
 
-Inside the container, the environment is mounted at `/opt/devcon/env`. Devcon configures `PATH`, `VIRTUAL_ENV`, `JAVA_HOME`, and Python, uv, Maven, Gradle, Cargo, and Rustup cache/install locations to use it. Bundled agents use a separate shared npm prefix described below; custom tools continue to use the workspace environment's npm prefix. Built-in agents receive explicit system instructions to run `devcon-env info` before installing project dependencies and not to retry `sudo`, `apt`, or system `pip`. `sudo`, `apt`, and `apt-get` are replaced with explanatory shims that point agents back to `devcon-env` instead of returning an ambiguous permission error.
+Inside the container, the environment is mounted at `/opt/devcon/env`. Devcon configures `PATH`, `VIRTUAL_ENV`, and Python, uv, Maven, Gradle, Cargo, and Rustup cache/install locations to use it. Bundled agents use a separate shared npm prefix described below; custom tools continue to use the workspace environment's npm prefix. Built-in agents receive explicit system instructions to run `devcon-env info` before installing project dependencies and not to retry `sudo`, `apt`, or system `pip`. `sudo`, `apt`, and `apt-get` are replaced with explanatory shims that point agents back to `devcon-env` instead of returning an ambiguous permission error.
 
 Common flows:
 
@@ -405,10 +405,6 @@ devcon-env info --json       # machine-readable status for agents/scripts
 # Persistent Python using the image's Python version
 devcon-env python ensure
 python -m pip install pytest
-
-# Persistent Eclipse Temurin JDK (downloaded from the Adoptium API)
-devcon-env java ensure 21
-java -version
 
 # Manage environments from the host
 devcon env list
