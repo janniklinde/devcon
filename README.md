@@ -70,6 +70,8 @@ devcon run -- git log --oneline # inspect history using the default read-only Gi
 devcon --cgroup pi              # delegate cgroup v2 controllers for resource-limit experiments
 devcon --coord --label exp1 claude # opt into cooperative peer coordination (roster, board, locks)
 devcon coord status             # inspect active peer sessions, statuses, and resource locks from the host
+devcon ssh add su02             # register a host-scoped SSH profile (supports ProxyJump on the host)
+devcon --ssh su02 codex         # grant container scoped SSH access to su02 only
 ```
 
 `devcon resume` shows the latest successful startup commands recorded for the exact current directory. Use ↑/↓ to choose one and ←/→ to scroll through a command that is wider than the terminal; the most recent command is selected by default. Press Enter once to edit the selected command and Enter again to execute it. Devcon keeps up to 20 distinct startup commands per directory in `~/.config/devcon/startup-history.json`. Administrative commands, help, invalid launches, and dry runs are not recorded.
@@ -121,13 +123,52 @@ devcon --publish 8080:80 run            # host port 8080 -> container port 80
 devcon --publish 0.0.0.0:3000:3000 run  # deliberately expose on all interfaces
 devcon --memory 16g --cpus 4 codex      # cap the whole container
 devcon --pass-env HF_TOKEN,WANDB_API_KEY pi  # copy host env vars in by name
+devcon --ssh su02 codex                 # host-scoped SSH with isolated key + host-side ProxyJump
 devcon --ssh-agent --with-git claude    # git push / ssh with your loaded keys
 ```
 
 - `--publish` (repeatable) binds to `127.0.0.1` unless you give an address, so dev servers are not exposed to your network by accident. It is ignored with `--network-host`, where container ports already are host ports.
 - `--memory` also sets the swap limit to the same value, so it is a real ceiling. `--cpus` accepts fractions. This caps the whole container; `--cgroup` is the separate tool for limits *inside* it.
 - `--pass-env` (repeatable, comma-separated) passes variables by name, so their values never appear in the `docker` command line or `--dry-run` output. Variables not set on the host are skipped with a warning.
-- `--ssh-agent` mounts the host agent socket (`$SSH_AUTH_SOCK`; Docker Desktop's built-in socket on macOS) and points `SSH_AUTH_SOCK` at it. Code in the container can *use* your loaded keys for as long as it runs, but cannot read them. Prefer `ssh-add -c` (confirm each use) or a dedicated key when running untrusted agents.
+- `--ssh ALIAS[,ALIAS]` (repeatable) grants host-scoped SSH access to one or more profiles created with `devcon ssh add <alias>`. Unlike `--ssh-agent`, it never exposes your personal SSH agent or `~/.ssh`: Devcon starts an ephemeral, per-session `ssh-agent` containing only the profile's dedicated key (destination-constrained via `ssh-add -h` on OpenSSH 8.9+), mounts a read-only OpenSSH config with pinned `known_hosts` at `/etc/ssh/ssh_config.d/00-devcon.conf`, and — when the profile uses `ProxyJump` — listens on an on-demand host-side Unix socket that runs `ssh -W` per connection so jump-host credentials and VPN routing stay on the host. Use `--no-ssh` to override `"ssh"` from `.devcon.json` for a single run. Cannot be combined with `--ssh-agent`.
+- `--ssh-agent` mounts the host agent socket (`$SSH_AUTH_SOCK`; Docker Desktop's built-in socket on macOS) and points `SSH_AUTH_SOCK` at it. Code in the container can *use* your loaded keys for as long as it runs, but cannot read them. Prefer `--ssh` for remote hosts, or `ssh-add -c` (confirm each use) / a dedicated key when running untrusted agents.
+
+### Scoped SSH profiles (`devcon ssh` / `--ssh`)
+
+Use `devcon ssh` to give an agent container access to specific remote hosts without exposing your personal SSH keys, `~/.ssh/config`, or jump-host credentials:
+
+```bash
+# One-time setup: inherits HostName/User/Port/ProxyJump from host `ssh -G su02`,
+# generates a dedicated keypair under ~/.config/devcon/ssh/keys/su02, pins host keys,
+# and asks whether to set up a remote Docker sandbox automatically
+devcon ssh add su02
+
+# Or configure the remote Docker sandbox directly using normal devcon flags:
+devcon ssh add su02 --jump so001 --cgroup --memory 32g --cpus 8 --shm 8g \
+  --work /mnt/nvme/work --mount /mnt/nvme/datasets:ro
+
+# Update remote sandbox settings later (re-runs remote gate + authorized_keys + test):
+devcon ssh configure su02 --gpu --mount /mnt/nvme/experiments
+
+# Launch a container with scoped SSH access (plain `ssh su02`, `scp`, `rsync` work directly)
+devcon --ssh su02 codex
+
+# Manage profiles & remote sandboxes
+devcon ssh list
+devcon ssh show su02
+devcon ssh test su02
+devcon ssh refresh-keys su02
+devcon ssh reset su02              # recreate remote sandbox container (keeps work/env)
+devcon ssh remove su02 --revoke    # remove local profile + revoke remote key & gate
+```
+
+- When `su02` uses a `ProxyJump` (e.g. `so001`), Devcon runs an **on-demand** host-side Unix-socket bridge that opens `ssh -W <su02>:<port> -- so001` only when the container connects via `/usr/local/bin/devcon-ssh-proxy`. Launching Devcon never blocks or fails if your VPN is currently off; if the agent tries `ssh su02` while off-VPN it gets a clear jump-host error, and once you connect to the VPN mid-session `ssh su02` works automatically without restarting the container. The container never sees `so001`'s keys, config, or network route, and no `authorized_keys` changes on `so001` are required.
+- When you answer yes during `devcon ssh add` (or pass any remote container flag, or run `devcon ssh configure`), Devcon provisions a forced-command gate script on the remote host (`~/devcon/gate-<alias>.sh`, `chmod 700`) and idempotently adds `restrict,command=".../gate-<alias>.sh" <pubkey>` to remote `~/.ssh/authorized_keys` without touching your other keys. Every `ssh <alias>` from the agent lands inside a non-root Docker container mounted to `~/devcon/work` (`/workspace`) and a persistent `~/devcon/env` (`/opt/devcon/env` with `devcon-env`), keeping your remote `$HOME`, `~/.ssh`, and Docker socket hidden. Pass `--no-sandbox` to `devcon ssh add` to skip the prompt.
+- Remote container flags match local Devcon terminology: `--image`, `--memory` (caps memory + swap equally), `--cpus`, `--shm` (e.g. `16g` for `/dev/shm`), `--pids`, `--gpu` / `--no-gpu`, `--cgroup` / `--no-cgroup`, `--network`, `--mount SRC[:DST][:ro|:rw]` (repeatable; omitting `DST` mounts at the same path inside the container), `--clear-mounts`, `--work` (remote host path for `/workspace`), and `--dir` (where `gate-<alias>.sh` and `env/` live on the remote).
+- With `--cgroup`, Devcon installs a fail-closed cgroup v2 delegation bootstrap (`~/devcon/cgroup-bootstrap-<alias>.sh`), verifies cgroup v2 delegation on the remote host during setup, and runs each SSH command in a disposable `docker run --rm -i` container (avoiding `docker exec` `EBUSY` on cgroup v2) that delegates `memory`, `io`, `pids`, and `cpu` to `$DEVCON_CGROUP_DIR` (`/sys/fs/cgroup/devcon`) and drops all privileges via `setpriv` before running user code. Without `--cgroup`, it uses a fast persistent container with `--cap-drop=ALL` and automatically probes `--security-opt=no-new-privileges:true` compatibility.
+- For long-running jobs that must survive SSH or VPN disconnects, the remote gate supports detached job commands (automatically documented in the agent's system instructions): `ssh <alias> '@bg start <job> <cmd>'`, `ssh <alias> '@bg status'`, `ssh <alias> '@bg logs <job> [lines]'`, and `ssh <alias> '@bg stop <job>'`.
+- When `--image devcon:latest` is requested and missing on the remote host, `devcon ssh configure` / `add` automatically builds `devcon:latest` on the remote from Devcon's bundled Dockerfile.
+- If `--home` is combined with `--ssh`, Devcon masks host `~/.ssh` read-only so personal keys and config stay hidden.
 
 ### Project defaults (`.devcon.json`)
 
@@ -147,7 +188,7 @@ Put launch defaults in a `.devcon.json` in the project directory (or any parent,
 }
 ```
 
-Supported keys: `image`, `env` (name, or `false` for `--no-env`), `home`, `strict`, `git` (`with`, `local`, `none` or `temp`), `mounts`, `publish`, `passEnv`, `memory`, `cpus`, `sshAgent`, `gpu`, `cgroup`, `networkHost`, `ipv4`, `coord` (`true`, `false` or a group name) and `label`. Relative `mounts` paths are resolved from the config file's directory.
+Supported keys: `image`, `env` (name, or `false` for `--no-env`), `home`, `strict`, `git` (`with`, `local`, `none` or `temp`), `mounts`, `publish`, `passEnv`, `memory`, `cpus`, `ssh`, `sshAgent`, `gpu`, `cgroup`, `networkHost`, `ipv4`, `coord` (`true`, `false` or a group name) and `label`. Relative `mounts` paths are resolved from the config file's directory.
 
 Each key maps onto the matching flag and is validated the same way. Flags on the command line win: `--memory 32g` replaces the config's `memory`, `--no-git` replaces its `git` mode, and list flags (`--publish`, `--mount`, `--pass-env`) add to the config's lists. The config applies only to launches, not to commands like `devcon env` or `devcon update`.
 

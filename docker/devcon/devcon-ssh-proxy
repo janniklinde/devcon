@@ -1,0 +1,87 @@
+#!/usr/bin/env node
+'use strict';
+
+// Bridges stdin/stdout to a host-side on-demand Unix socket for OpenSSH
+// ProxyCommand. Surfaces host jump-connection failures cleanly when the remote
+// jump host is unreachable (for example when a VPN is disconnected).
+
+const fs = require('fs');
+const net = require('net');
+
+const socketPath = process.argv[2];
+if (!socketPath) {
+  console.error('Usage: devcon-ssh-proxy <unix-socket-path>');
+  process.exit(2);
+}
+
+const errFilePath = `${socketPath}.err`;
+const RETRY_DEADLINE_MS = Date.now() + 5000;
+const RETRY_INTERVAL_MS = 200;
+
+function readBridgeError() {
+  try {
+    const content = fs.readFileSync(errFilePath, 'utf8').trim();
+    return content ? content.slice(0, 512) : '';
+  } catch {
+    return '';
+  }
+}
+
+function connect() {
+  let connected = false;
+  let bytesReceived = 0;
+  const socket = net.createConnection({ path: socketPath, allowHalfOpen: true });
+
+  socket.once('connect', () => {
+    connected = true;
+    process.stdin.pipe(socket);
+  });
+
+  socket.on('data', (chunk) => {
+    bytesReceived += chunk.length;
+    if (!process.stdout.write(chunk)) {
+      socket.pause();
+      process.stdout.once('drain', () => socket.resume());
+    }
+  });
+
+  socket.on('end', () => {
+    socket.end();
+  });
+
+  socket.on('error', (err) => {
+    if (!connected && (err.code === 'ENOENT' || err.code === 'ECONNREFUSED') && Date.now() < RETRY_DEADLINE_MS) {
+      setTimeout(connect, RETRY_INTERVAL_MS);
+      return;
+    }
+    console.error(`devcon-ssh-proxy: failed to connect to ${socketPath}: ${err.message}`);
+    process.exit(1);
+  });
+
+  socket.on('close', (hadError) => {
+    if (!connected) {
+      return;
+    }
+    if (bytesReceived === 0) {
+      const detail = readBridgeError();
+      if (detail) {
+        console.error(`devcon-ssh-proxy: jump host connection failed (is VPN connected?): ${detail}`);
+      } else {
+        console.error('devcon-ssh-proxy: jump host closed connection before SSH banner (is VPN connected?)');
+      }
+      process.exit(1);
+    }
+    process.exit(hadError ? 1 : 0);
+  });
+
+  process.stdout.on('error', () => {
+    socket.destroy();
+    process.exit(0);
+  });
+
+  process.stdin.on('error', () => {
+    socket.end();
+  });
+}
+
+connect();

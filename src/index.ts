@@ -21,6 +21,15 @@ import {
 import * as os from 'os';
 import * as path from 'path';
 import * as readline from 'readline';
+import {
+  handleSshCommand,
+  loadSshRegistry,
+  parseSshTargets,
+  prepareScopedSshSession,
+  resolveSshProfiles,
+  ScopedSshSession,
+  SSH_AGENT_CONTAINER_SOCKET,
+} from './ssh';
 
 interface ToolDefinition {
   image: string;
@@ -49,6 +58,7 @@ interface CliOptions {
   memory?: string;
   cpus?: string;
   sshAgent: boolean;
+  sshTargets: string[];
   noProjectConfig: boolean;
   // Canonical names of the devcon flags given explicitly (not env-var defaults).
   providedFlags: Set<string>;
@@ -139,6 +149,7 @@ interface DockerLaunchPlan {
   args: string[];
   cleanup: () => void;
   cleanupTargets: string[];
+  cleanupProcessGroups?: number[];
   tempGitDir?: string;
   coordSession?: CoordSession;
 }
@@ -1428,6 +1439,8 @@ const FLAG_SPECS: FlagSpec[] = [
   { names: ['--cpus'], value: 'required', example: '--cpus 4', apply: (o, v) => { o.cpus = validateCpuLimit(v!); } },
   { names: ['--ssh-agent'], group: 'ssh-agent', apply: (o) => { o.sshAgent = true; } },
   { names: ['--no-ssh-agent'], group: 'ssh-agent', apply: (o) => { o.sshAgent = false; } },
+  { names: ['--ssh'], value: 'required', group: 'ssh', repeatable: true, example: '--ssh su02', apply: (o, v) => { o.sshTargets.push(...parseSshTargets(v!)); } },
+  { names: ['--no-ssh'], group: 'ssh', apply: (o) => { o.sshTargets = []; } },
   { names: ['--home'], group: 'home', apply: (o) => { o.shareHome = true; } },
   { names: ['--no-home'], group: 'home', apply: (o) => { o.shareHome = false; } },
   { names: ['--with-git'], group: 'git', apply: (o) => { o.allowGit = true; } },
@@ -1485,6 +1498,7 @@ const SUBCOMMAND_ALLOWED_FLAGS: Record<string, string[]> = {
   rebuild: ['--dry-run', '--network-host'],
   env: ['--dry-run'],
   coord: ['--dry-run', '--coord'],
+  ssh: ['--dry-run'],
   sensitive: ['--dry-run'],
   'skip-scan': ['--dry-run'],
   webhub: ['--dry-run'],
@@ -1557,6 +1571,7 @@ function defaultCliOptions(): CliOptions {
     memory: undefined,
     cpus: undefined,
     sshAgent: false,
+    sshTargets: [],
     noProjectConfig: false,
     shareHome: SHARE_HOME_DEFAULT,
     strictSandbox: false,
@@ -1631,6 +1646,11 @@ function parseArgs(argv: string[]): CliOptions {
 
     if (!options.toolName) {
       options.toolName = arg;
+      // Forward all flags after `ssh` directly to the ssh subcommand so it can
+      // share normal devcon flag names (--cgroup, --gpu, --memory, --mount, ...).
+      if (arg === 'ssh') {
+        forward = true;
+      }
       continue;
     }
     options.toolArgs.push(arg);
@@ -1715,6 +1735,7 @@ const PROJECT_CONFIG_KEYS: Record<string, ProjectConfigKey> = {
   memory: configString('--memory'),
   cpus: configString('--cpus'),
   sshAgent: configBoolean('--ssh-agent', '--no-ssh-agent'),
+  ssh: (value, key, configDir) => (value === false ? ['--no-ssh'] : configList('--ssh')(value, key, configDir)),
   gpu: configBoolean('--gpu', '--no-gpu'),
   cgroup: configBoolean('--cgroup', '--no-cgroup'),
   networkHost: configBoolean('--network-host'),
@@ -2558,6 +2579,9 @@ function createWebLauncherScript(
   const scriptPath = path.join(launcherDir, 'launch.sh');
   const cleanupTargets = [...launch.cleanupTargets, launcherDir];
   const cleanupCommandLines: string[] = [];
+  for (const pgid of launch.cleanupProcessGroups ?? []) {
+    cleanupCommandLines.push(`  kill -- -${pgid} >/dev/null 2>&1 || kill ${pgid} >/dev/null 2>&1 || true`);
+  }
   if (launch.coordSession) {
     const coordEnvPrefix = `DEVCON_COORD_DIR=${shellQuote(launch.coordSession.groupDir)} DEVCON_COORD_HOST=1`;
     cleanupCommandLines.push(
@@ -3580,6 +3604,7 @@ function printHelp(tools: ToolMap): void {
   console.log('  devcon doctor | devcon --version');
   console.log('  devcon env <list|create|use|attach|clone|set-size|inspect|delete> [options]');
   console.log('  devcon coord [status|messages|post|locks|unlock] [--group NAME]');
+  console.log('  devcon ssh <list|add|configure|reset|show|refresh-keys|test|remove> [options]');
   console.log('  devcon webhub --allow <path> [--allow <path> ...] [--host 0.0.0.0] [--port 7690] [--password <pass>]\n');
   console.log('Flags:');
   console.log('  --dry-run     Print the docker command without executing it');
@@ -3599,6 +3624,8 @@ function printHelp(tools: ToolMap): void {
   console.log('  --memory SIZE Cap container memory, swap included (e.g. 16g)');
   console.log('  --cpus N      Cap container CPU usage (e.g. 4 or 1.5)');
   console.log('  --ssh-agent   Forward the host SSH agent so git/ssh can use loaded keys without copying them');
+  console.log('  --ssh ALIAS[,ALIAS] Grant host-scoped SSH access to configured profile(s) with an isolated agent and on-demand host-side jump bridge (repeatable)');
+  console.log('  --no-ssh      Disable scoped SSH profiles from .devcon.json for this run');
   console.log('  --no-project-config Ignore .devcon.json launch defaults for this run');
   console.log('  --export-patch[=PATH] Export changes from temp-git repo after run (defaults to .devcon/drafts/<ts>.patch)');
   console.log('  --network-host, -network-host Use host networking (helps with VPNs that block Docker bridge DNS/NAT)');
@@ -3626,6 +3653,7 @@ function printHelp(tools: ToolMap): void {
   console.log('  doctor        Check docker, the image, SSH agent, and the project config; exit 1 on failures');
   console.log('  env           Create, select, clone, inspect, or delete persistent development environments');
   console.log('  coord         Inspect peer sessions, post board messages, or manage cooperative resource locks from the host');
+  console.log('  ssh           Configure and test host-scoped SSH profiles for use with --ssh');
   console.log('  webhub        Start a browser hub that can launch/manage --web sessions in whitelisted directories');
   console.log('  run           Launch an interactive container shell (default image)');
   console.log('\nTools:');
@@ -3657,7 +3685,6 @@ function appendTerminalEnvironment(dockerArgs: string[], webMode: boolean): void
   }
 }
 
-const SSH_AGENT_CONTAINER_SOCKET = '/run/devcon/ssh-agent.sock';
 // Docker Desktop on macOS exposes the host agent through this fixed VM path.
 const DOCKER_DESKTOP_SSH_AGENT_SOCKET = '/run/host-services/ssh-auth.sock';
 
@@ -3740,6 +3767,7 @@ function buildDockerArgs(options: {
   memory?: string;
   cpus?: string;
   sshAgent?: boolean;
+  scopedSshSession?: ScopedSshSession;
 }): DockerLaunchPlan {
   const dockerArgs: string[] = ['run', '--rm', '-it'];
   appendTerminalEnvironment(dockerArgs, options.webMode);
@@ -3893,6 +3921,19 @@ function buildDockerArgs(options: {
     console.log(`Peer coordination enabled: group "${group}", session "${sessionId}"${labelNote}.`);
   }
 
+  if (options.scopedSshSession) {
+    for (const mount of options.scopedSshSession.mounts) {
+      dockerArgs.push('--mount', `type=bind,source=${mount.source},target=${mount.target}${mount.readOnly ? ',readonly' : ''}`);
+    }
+    for (const [key, value] of Object.entries(options.scopedSshSession.env)) {
+      dockerArgs.push('-e', `${key}=${value}`);
+    }
+    const summary = options.scopedSshSession.profiles
+      .map((profile) => (profile.proxyJump ? `${profile.name} (via host jump ${profile.proxyJump})` : profile.name))
+      .join(', ');
+    console.log(`Scoped SSH enabled: ${summary}. Isolated host-constrained agent active.`);
+  }
+
   if (shareHome && homeDir && existsSync(homeDir)) {
     const normalizedHome = path.resolve(homeDir);
     const mountSpec = homeReadOnly
@@ -3901,6 +3942,11 @@ function buildDockerArgs(options: {
     dockerArgs.push('--mount', mountSpec);
     dockerArgs.push('-e', `HOME=${normalizedHome}`);
     homeEnvSet = true;
+    if (options.scopedSshSession && existsSync(path.join(normalizedHome, '.ssh'))) {
+      const emptySshDir = createPlaceholder('dir', cleanupTargets);
+      dockerArgs.push('--mount', `type=bind,source=${emptySshDir},target=${path.join(normalizedHome, '.ssh')},readonly`);
+      console.log('Masked host ~/.ssh while --ssh is active so personal SSH keys and config stay hidden.');
+    }
   }
 
   if (!homeEnvSet && homeDir) {
@@ -3953,6 +3999,7 @@ function buildDockerArgs(options: {
     sharedSkillsPath ? buildSharedSkillsAgentInstructions(sharedSkillsPath) : undefined,
     environmentInstructions,
     coordInstructions,
+    options.scopedSshSession?.agentInstructions,
   ].filter((instructions): instructions is string => Boolean(instructions)).join('\n\n');
 
   if (agentInstructions) {
@@ -4135,6 +4182,9 @@ ${initScriptLines.join('\n')}
   }
 
   const cleanup = (): void => {
+    if (options.scopedSshSession) {
+      options.scopedSshSession.cleanup();
+    }
     if (options.coordSession && !options.dryRun) {
       cleanupCoordSessionFiles(options.coordSession.groupDir, options.coordSession.sessionId);
     }
@@ -4151,7 +4201,8 @@ ${initScriptLines.join('\n')}
     command: 'docker',
     args: dockerArgs,
     cleanup,
-    cleanupTargets: [...cleanupTargets],
+    cleanupTargets: [...cleanupTargets, ...(options.scopedSshSession?.cleanupTargets ?? [])],
+    cleanupProcessGroups: [...(options.scopedSshSession?.cleanupProcessGroups ?? [])],
     tempGitDir,
     coordSession: options.coordSession,
   };
@@ -4188,6 +4239,21 @@ function handleDoctorCommand(args: string[], cwd: string): void {
     report(true, 'ssh agent', `${resolveSshAgentSocket()} (usable with --ssh-agent)`);
   } catch (error) {
     report('warn', 'ssh agent', error instanceof Error ? error.message.replace(/^--ssh-agent[: ]*/, '') : String(error));
+  }
+  try {
+    const sshProfiles = Object.values(loadSshRegistry().profiles).sort((a, b) => a.name.localeCompare(b.name));
+    if (sshProfiles.length === 0) {
+      report(true, 'ssh profiles', 'none (add with "devcon ssh add <alias>")');
+    } else {
+      const incomplete = sshProfiles.filter((p) => !existsSync(p.keyPath) || p.knownHosts.length === 0).map((p) => p.name);
+      if (incomplete.length > 0) {
+        report('warn', 'ssh profiles', `${sshProfiles.length} configured (${sshProfiles.map((p) => p.name).join(', ')}); incomplete: ${incomplete.join(', ')}`);
+      } else {
+        report(true, 'ssh profiles', `${sshProfiles.length} configured (${sshProfiles.map((p) => p.name).join(', ')})`);
+      }
+    }
+  } catch (error) {
+    report(false, 'ssh profiles', error instanceof Error ? error.message : String(error));
   }
   try {
     const config = loadProjectConfig(cwd);
@@ -4255,6 +4321,9 @@ async function main(): Promise<void> {
       case 'coord':
         handleCoordCommand(cliOptions.toolArgs, cliOptions.coordGroup ?? COORD_DEFAULT_GROUP);
         return;
+      case 'ssh':
+        await handleSshCommand(cliOptions.toolArgs);
+        return;
       case 'sensitive':
         handleSensitiveCommand(cliOptions.toolArgs, cwd);
         return;
@@ -4296,7 +4365,11 @@ async function main(): Promise<void> {
   if (options.label && !options.coordGroup) {
     throw new Error('--label requires --coord (or DEVCON_COORD).');
   }
+  if (options.sshAgent && options.sshTargets.length > 0) {
+    throw new Error('Cannot combine --ssh with --ssh-agent: --ssh uses an isolated host-scoped SSH agent so your personal agent keys are not exposed.');
+  }
 
+  const scopedSshProfiles = options.sshTargets.length > 0 ? resolveSshProfiles(options.sshTargets) : [];
   const extraMounts = resolveExtraMounts(options.mountPaths, cwd);
   const isShell = toolName === 'run';
   let tool: ToolDefinition;
@@ -4356,34 +4429,52 @@ async function main(): Promise<void> {
     })
     : undefined;
 
-  const launch = buildDockerArgs({
-    webMode: options.webMode,
-    cwd,
-    toolName: toolName,
-    tool,
-    toolArgs: options.toolArgs,
-    extraMounts,
-    shareHome: options.shareHome && tool.shareHome !== false,
-    strictSandbox: options.strictSandbox,
-    image,
-    allowGit: options.allowGit,
-    localGit: options.localGit,
-    hideGit: options.hideGit,
-    tempGit: options.tempGit,
-    forceIpv4: options.forceIpv4,
-    networkHost,
-    gpu: options.gpu,
-    cgroup: options.cgroup,
-    environment: persistentEnvironment,
-    coordSession,
-    dryRun: options.dryRun,
-    managedAgentInstall,
-    publish: options.publish,
-    passEnv: options.passEnv,
-    memory: options.memory,
-    cpus: options.cpus,
-    sshAgent: options.sshAgent,
-  });
+  const scopedSshSession = scopedSshProfiles.length > 0
+    ? await prepareScopedSshSession(scopedSshProfiles, {
+      dryRun: options.dryRun,
+      webMode: options.webMode,
+      containerMode: true,
+    })
+    : undefined;
+
+  let launch: DockerLaunchPlan;
+  try {
+    launch = buildDockerArgs({
+      webMode: options.webMode,
+      cwd,
+      toolName: toolName,
+      tool,
+      toolArgs: options.toolArgs,
+      extraMounts,
+      shareHome: options.shareHome && tool.shareHome !== false,
+      strictSandbox: options.strictSandbox,
+      image,
+      allowGit: options.allowGit,
+      localGit: options.localGit,
+      hideGit: options.hideGit,
+      tempGit: options.tempGit,
+      forceIpv4: options.forceIpv4,
+      networkHost,
+      gpu: options.gpu,
+      cgroup: options.cgroup,
+      environment: persistentEnvironment,
+      coordSession,
+      dryRun: options.dryRun,
+      managedAgentInstall,
+      publish: options.publish,
+      passEnv: options.passEnv,
+      memory: options.memory,
+      cpus: options.cpus,
+      sshAgent: options.sshAgent,
+      scopedSshSession,
+    });
+  } catch (error) {
+    scopedSshSession?.cleanup();
+    if (coordSession && !options.dryRun) {
+      cleanupCoordSessionFiles(coordSession.groupDir, coordSession.sessionId);
+    }
+    throw error;
+  }
 
   if (options.webMode) {
     if (options.tempGit) {
