@@ -13,6 +13,7 @@ const SELF_WORKSPACE = process.env.DEVCON_COORD_WORKSPACE
   || (process.env.DEVCON_WORKSPACE ? path.basename(process.env.DEVCON_WORKSPACE) : '');
 const SELF_LABEL = process.env.DEVCON_SESSION_LABEL || '';
 const IS_HOST = process.env.DEVCON_COORD_HOST === '1';
+const REMOTE_MODE = process.env.DEVCON_COORD_REMOTE === '1';
 
 const SESSIONS_DIR = path.join(COORD_DIR, 'sessions');
 const STATUS_DIR = path.join(COORD_DIR, 'status');
@@ -199,7 +200,7 @@ function isLockActive(lock, activeSessionIds) {
   if (!Number.isFinite(expiresMs) || expiresMs <= Date.now()) {
     return false;
   }
-  if (lock.ownerSessionId !== 'host' && activeSessionIds && !activeSessionIds.has(lock.ownerSessionId)) {
+  if (!REMOTE_MODE && lock.ownerSessionId !== 'host' && activeSessionIds && !activeSessionIds.has(lock.ownerSessionId)) {
     return false;
   }
   return true;

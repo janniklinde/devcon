@@ -74,6 +74,7 @@ export const SSH_CONTAINER_CONFIG_D_PATH = '/etc/ssh/ssh_config.d/00-devcon.conf
 export const SSH_PROXY_HELPER_HOST_PATH = path.resolve(__dirname, '..', 'docker', 'devcon', 'devcon-ssh-proxy');
 export const SSH_PROXY_HELPER_CONTAINER_PATH = '/usr/local/bin/devcon-ssh-proxy';
 const ENV_HELPER_HOST_PATH = path.resolve(__dirname, '..', 'docker', 'devcon', 'devcon-env');
+const COORD_HELPER_HOST_PATH = path.resolve(__dirname, '..', 'docker', 'devcon', 'devcon-coord');
 const DEFAULT_IMAGE_DOCKERFILE_PATH = path.resolve(__dirname, '..', 'docker', 'devcon', 'Dockerfile');
 const DEFAULT_DEVCON_IMAGE = 'devcon:latest';
 const SSH_BRIDGE_SCRIPT_PATH = path.resolve(__dirname, 'ssh-bridge.js');
@@ -486,6 +487,7 @@ export function buildScopedSshAgentInstructions(profiles: SshProfile[]): string 
         `  - For long-running jobs that must survive SSH/VPN disconnects (never rely on \`nohup ... &\` over a normal ssh call), use the gate's detached job commands:`,
         `    - \`ssh ${p.name} '@bg start <job-name> <command>'\` (starts a detached remote container with the same mounts${p.sandbox.cgroup ? ' and cgroup delegation' : ''})`,
         `    - \`ssh ${p.name} '@bg status'\` | \`ssh ${p.name} '@bg logs <job-name> [lines]'\` | \`ssh ${p.name} '@bg stop <job-name>'\``,
+        `  - Before starting heavy benchmarks on \`${p.name}\`, check \`ssh ${p.name} '@bg status'\`, \`ssh ${p.name} 'devcon-coord locks'\`, and \`ssh ${p.name} 'uptime'\`, and acquire an advisory remote lock with \`ssh ${p.name} 'devcon-coord lock benchmark --ttl 2h --reason "..."'\` (unlock when done; remote locks live in \`/run/devcon/coord\` on \`${p.name}\` and survive disconnects).`,
       );
     }
   }
@@ -1042,6 +1044,9 @@ function buildRemoteSandboxSetupScript(
   const envHelperB64 = existsSync(ENV_HELPER_HOST_PATH)
     ? readFileSync(ENV_HELPER_HOST_PATH).toString('base64')
     : '';
+  const coordHelperB64 = existsSync(COORD_HELPER_HOST_PATH)
+    ? readFileSync(COORD_HELPER_HOST_PATH).toString('base64')
+    : '';
   const defaultDockerfileB64 = sandbox.image === DEFAULT_DEVCON_IMAGE && existsSync(DEFAULT_IMAGE_DOCKERFILE_PATH)
     ? readFileSync(DEFAULT_IMAGE_DOCKERFILE_PATH).toString('base64')
     : '';
@@ -1076,6 +1081,10 @@ function buildRemoteSandboxSetupScript(
     '    -e HOME=/workspace \\',
     '    -e DEVCON_ENV=/opt/devcon/env \\',
     `    -e DEVCON_ENV_NAME=${shellQuote(`remote-${profile.name}`)} \\`,
+    '    -e DEVCON_COORD_DIR=/run/devcon/coord \\',
+    `    -e DEVCON_COORD_GROUP=${shellQuote(`remote-${profile.name}`)} \\`,
+    `    -e DEVCON_SESSION_ID=${shellQuote(`remote-${profile.name}`)} \\`,
+    '    -e DEVCON_COORD_REMOTE=1 \\',
     '    -e VIRTUAL_ENV=/opt/devcon/env/python \\',
     '    -e PIP_CACHE_DIR=/opt/devcon/env/cache/pip \\',
     '    -e UV_CACHE_DIR=/opt/devcon/env/cache/uv \\',
@@ -1093,6 +1102,8 @@ function buildRemoteSandboxSetupScript(
     `WORK_DIR=${workDirExpr}`,
     'ENV_DIR="$BASE_DIR/env"',
     'ENV_HELPER_PATH="$BASE_DIR/devcon-env"',
+    'COORD_DIR="$BASE_DIR/coord"',
+    'COORD_HELPER_PATH="$BASE_DIR/devcon-coord"',
     `GATE_PATH="$BASE_DIR/${gateFilename}"`,
     `BOOTSTRAP_PATH="$BASE_DIR/${bootstrapFilename}"`,
     `CONTAINER=${shellQuote(sandbox.containerName)}`,
@@ -1125,7 +1136,7 @@ function buildRemoteSandboxSetupScript(
       ]),
     'fi',
     '',
-    'mkdir -p "$BASE_DIR" "$WORK_DIR" "$ENV_DIR"',
+    'mkdir -p "$BASE_DIR" "$WORK_DIR" "$ENV_DIR" "$COORD_DIR/sessions" "$COORD_DIR/status" "$COORD_DIR/board" "$COORD_DIR/locks"',
   ];
 
   if (envHelperB64) {
@@ -1133,6 +1144,13 @@ function buildRemoteSandboxSetupScript(
       `printf '%s' ${shellQuote(envHelperB64)} | base64 -d > "$ENV_HELPER_PATH.devcon.$$.tmp"`,
       'chmod 755 "$ENV_HELPER_PATH.devcon.$$.tmp"',
       'mv "$ENV_HELPER_PATH.devcon.$$.tmp" "$ENV_HELPER_PATH"',
+    );
+  }
+  if (coordHelperB64) {
+    setupLines.push(
+      `printf '%s' ${shellQuote(coordHelperB64)} | base64 -d > "$COORD_HELPER_PATH.devcon.$$.tmp"`,
+      'chmod 755 "$COORD_HELPER_PATH.devcon.$$.tmp"',
+      'mv "$COORD_HELPER_PATH.devcon.$$.tmp" "$COORD_HELPER_PATH"',
     );
   }
 
@@ -1260,13 +1278,15 @@ function buildRemoteSandboxSetupScript(
     '  printf \'WORK=%s\\n\' "$(printf "\'%s\'" "$(printf \'%s\' "$WORK_DIR" | sed "s/\'/\'\\\\\'\'/g")")"',
     '  printf \'ENV_DIR=%s\\n\' "$(printf "\'%s\'" "$(printf \'%s\' "$ENV_DIR" | sed "s/\'/\'\\\\\'\'/g")")"',
     '  printf \'ENV_HELPER=%s\\n\' "$(printf "\'%s\'" "$(printf \'%s\' "$ENV_HELPER_PATH" | sed "s/\'/\'\\\\\'\'/g")")"',
+    '  printf \'COORD_DIR=%s\\n\' "$(printf "\'%s\'" "$(printf \'%s\' "$COORD_DIR" | sed "s/\'/\'\\\\\'\'/g")")"',
+    '  printf \'COORD_HELPER=%s\\n\' "$(printf "\'%s\'" "$(printf \'%s\' "$COORD_HELPER_PATH" | sed "s/\'/\'\\\\\'\'/g")")"',
   );
 
   if (sandbox.cgroup) {
     setupLines.push(
       '  printf \'BOOTSTRAP=%s\\n\' "$(printf "\'%s\'" "$(printf \'%s\' "$BOOTSTRAP_PATH" | sed "s/\'/\'\\\\\'\'/g")")"',
       "  cat <<'DEVCON_GATE_CGROUP_FN_HEAD'",
-      'mkdir -p "$WORK" "$ENV_DIR"',
+      'mkdir -p "$WORK" "$ENV_DIR" "$COORD_DIR/sessions" "$COORD_DIR/status" "$COORD_DIR/board" "$COORD_DIR/locks"',
       '',
       'if [ -z "${SSH_ORIGINAL_COMMAND:-}" ]; then',
       '  echo "Interactive shells are disabled; pass a command." >&2',
@@ -1296,6 +1316,8 @@ function buildRemoteSandboxSetupScript(
       `  printf '    --pids-limit=%s%s \\\\\\n' "$PIDS_LIMIT" ${shellQuote(extraFlagsSnippet)}`,
       "  cat <<'DEVCON_GATE_CGROUP_FN_TAIL'",
       ...(envHelperB64 ? ['    -v "$ENV_HELPER:/usr/local/bin/devcon-env:ro" \\'] : []),
+      ...(coordHelperB64 ? ['    -v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro" \\'] : []),
+      '    -v "$COORD_DIR:/run/devcon/coord" \\',
       '    -v "$ENV_DIR:/opt/devcon/env" \\',
       '    -v "$WORK:/workspace" \\',
       '    -w /workspace \\',
@@ -1323,6 +1345,8 @@ function buildRemoteSandboxSetupScript(
       `  printf '  --pids-limit=%s%s \\\\\\n' "$PIDS_LIMIT" ${shellQuote(extraFlagsSnippet.replace(/\n    /g, '\n  '))}`,
       "  cat <<'DEVCON_GATE_CGROUP_TAIL'",
       ...(envHelperB64 ? ['  -v "$ENV_HELPER:/usr/local/bin/devcon-env:ro" \\'] : []),
+      ...(coordHelperB64 ? ['  -v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro" \\'] : []),
+      '  -v "$COORD_DIR:/run/devcon/coord" \\',
       '  -v "$ENV_DIR:/opt/devcon/env" \\',
       '  -v "$WORK:/workspace" \\',
       '  -w /workspace \\',
@@ -1332,7 +1356,7 @@ function buildRemoteSandboxSetupScript(
   } else {
     setupLines.push(
       "  cat <<'DEVCON_GATE_FN_HEAD'",
-      'mkdir -p "$WORK" "$ENV_DIR"',
+      'mkdir -p "$WORK" "$ENV_DIR" "$COORD_DIR/sessions" "$COORD_DIR/status" "$COORD_DIR/board" "$COORD_DIR/locks"',
       '',
       'if [ -z "${SSH_ORIGINAL_COMMAND:-}" ]; then',
       '  echo "Interactive shells are disabled; pass a command." >&2',
@@ -1354,6 +1378,8 @@ function buildRemoteSandboxSetupScript(
       "  cat <<'DEVCON_GATE_MID'",
       ...envFlagsLines,
       ...(envHelperB64 ? ['    -v "$ENV_HELPER:/usr/local/bin/devcon-env:ro" \\'] : []),
+      ...(coordHelperB64 ? ['    -v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro" \\'] : []),
+      '    -v "$COORD_DIR:/run/devcon/coord" \\',
       '    -v "$ENV_DIR:/opt/devcon/env" \\',
       '    -v "$WORK:/workspace" \\',
       '    -w /workspace \\',
@@ -1376,6 +1402,8 @@ function buildRemoteSandboxSetupScript(
       "  cat <<'DEVCON_GATE_TAIL'",
       ...envFlagsLines,
       ...(envHelperB64 ? ['    -v "$ENV_HELPER:/usr/local/bin/devcon-env:ro" \\'] : []),
+      ...(coordHelperB64 ? ['    -v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro" \\'] : []),
+      '    -v "$COORD_DIR:/run/devcon/coord" \\',
       '    -v "$ENV_DIR:/opt/devcon/env" \\',
       '    -v "$WORK:/workspace" \\',
       '    -w /workspace \\',

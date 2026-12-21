@@ -9,7 +9,7 @@
 - Optionally bind-mount extra host directories for a single run via `--mount PATH[:NAME]` (repeatable), mounted under `/workspace/<folder-name>` by default or `/workspace/NAME` when an alias is supplied.
 - Optionally expose all host NVIDIA GPUs to a tool container with `--gpu`.
 - Opt into cgroup v2 controller delegation (`--cgroup`) so agents can run memory- and I/O-bounded experiments without root inside the container.
-- Optionally enable cooperative peer coordination (`--coord[=GROUP]`) so concurrent agent containers can inspect active peer sessions, share status notes/messages, and claim advisory resource locks before running heavy experiments.
+- Enable cooperative peer coordination by default (`--coord[=GROUP]`, opt out with `--no-coord`) so concurrent agent containers can inspect active peer sessions, share status notes/messages, and claim advisory resource locks before running heavy experiments.
 - Keep the host home directory private by default. Opt in with `--home` or `DEVCON_SHARE_HOME=1`, or whitelist individual directories via `writablePaths` so credentials like `~/.codex` can still be shared.
 - Share global agent skills across all bundled harnesses through the host's `~/.agents/skills` directory, without requiring the persistent development environment.
 - Automatically attach a persistent, non-root development environment to each workspace so agents can retain Python environments, user binaries, and build caches without retaining the container root filesystem.
@@ -268,8 +268,8 @@ Useful flags (place before `--` that separates devcon flags from tool args):
   Agent installs and image builds use host networking by default; see `DEVCON_BUILD_NETWORK` below.
 - `--ipv4` / `-ipv4` – Force IPv4-only networking by disabling IPv6 inside the container.
 - `--gpu` / `--gpu=nvidia` – Give the container access to all NVIDIA GPUs. Requires an NVIDIA driver, Docker 19.03+, and NVIDIA Container Toolkit configured on the host.
-- `--coord` / `--coord=GROUP` – Opt into cooperative peer coordination for this run (defaults to group `default`; set `DEVCON_COORD=1` or `DEVCON_COORD=GROUP` to make it the default, and `--no-coord` to disable).
-- `--label TEXT` – Attach a short human-readable label to a coordinated session (requires `--coord`).
+- `--coord` / `--coord=GROUP` – Set the cooperative peer coordination group (enabled by default in group `default`; pass `--no-coord` or set `DEVCON_COORD=0` to disable, or `DEVCON_COORD=GROUP` to change the default group).
+- `--label TEXT` – Attach a short human-readable label to a coordinated session.
 - `--web` – Run the tool inside tmux and expose it through the built-in web terminal.
 - `--web-host HOST` – Override web server bind host (default: `0.0.0.0`).
 - `--web-port PORT` – Override web server port (default: `7682`).
@@ -340,18 +340,21 @@ Only the delegated subtree is user-owned; the agent cannot change the container'
 
 ## Peer coordination (`--coord`)
 
-When running multiple agent CLIs concurrently on the same machine, `--coord` (or `--coord=GROUP`) lets containers see basic info about active peer sessions, post notes to a shared board, and acquire advisory resource locks (e.g. `benchmark`, `gpu`, `build`) so experiments do not compete for CPU, memory, disk, or GPU:
+Peer coordination is **enabled by default** in group `default`. When running multiple agent CLIs concurrently on the same machine, containers can see basic info about active peer sessions, post notes to a shared board, and acquire advisory resource locks (e.g. `benchmark`, `gpu`, `build`) so experiments do not compete for CPU, memory, disk, or GPU:
 
 ```bash
-# Join the default coordination group with an optional label
-devcon --coord --label ooc-bench claude
-devcon --coord --label reviewer codex
+# Join the default coordination group (automatic) with an optional label
+devcon --label ooc-bench claude
+devcon --label reviewer codex
 
 # Or isolate a subset of sessions in a named group
 devcon --coord=benchmarks pi
+
+# Opt out for one run
+devcon --no-coord codex
 ```
 
-Set `DEVCON_COORD=1` (for `default`) or `DEVCON_COORD=<group>` in your shell to enable coordination by default; pass `--no-coord` to opt out for a single run.
+Set `DEVCON_COORD=0` in your shell to disable coordination by default, or `DEVCON_COORD=<group>` to choose another default group. Remote SSH Docker sandboxes provisioned with `devcon ssh configure` also mount `/usr/local/bin/devcon-coord` backed by `~/devcon/coord` (`DEVCON_COORD_REMOTE=1`), so remote TTL-based advisory locks (`ssh su02 'devcon-coord lock benchmark --ttl 2h'`) persist across disconnects and across workstations.
 
 Inside a coordinated container, Devcon mounts host-verified session metadata read-only at `/run/devcon/coord/sessions`, writable `status/`, `board/`, and `locks/` subdirectories under `/run/devcon/coord/`, and the `devcon-coord` helper at `/usr/local/bin/devcon-coord`. Bundled agents automatically receive instructions with their `DEVCON_SESSION_ID` to check peer status and take a lock before heavy runs.
 

@@ -458,8 +458,10 @@ process.exit(2);
 
       const gatePath = path.join(remoteHome, 'devcon', 'gate-sbox.sh');
       const envHelperRemote = path.join(remoteHome, 'devcon', 'devcon-env');
+      const coordHelperRemote = path.join(remoteHome, 'devcon', 'devcon-coord');
       assert.ok(fs.existsSync(gatePath), 'remote gate script should be created');
       assert.ok(fs.existsSync(envHelperRemote), 'remote devcon-env helper should be uploaded');
+      assert.ok(fs.existsSync(coordHelperRemote), 'remote devcon-coord helper should be uploaded');
       assert.equal(fs.statSync(gatePath).mode & 0o777, 0o700, 'gate script should be mode 0700');
       const syntaxCheck = spawnSync('bash', ['-n', gatePath], { encoding: 'utf8' });
       assert.equal(syntaxCheck.status, 0, syntaxCheck.stderr);
@@ -473,6 +475,9 @@ process.exit(2);
       assert.ok(gateText1.includes('-v /data:/data:ro'));
       assert.ok(gateText1.includes('-v "$ENV_DIR:/opt/devcon/env"'));
       assert.ok(gateText1.includes('-v "$ENV_HELPER:/usr/local/bin/devcon-env:ro"'));
+      assert.ok(gateText1.includes('-v "$COORD_DIR:/run/devcon/coord"'));
+      assert.ok(gateText1.includes('-v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro"'));
+      assert.ok(gateText1.includes('DEVCON_COORD_REMOTE=1'));
       assert.ok(gateText1.includes('--pids-limit=512'));
 
       // Execute the generated gate script against fake docker.
@@ -599,6 +604,7 @@ process.exit(2);
           assert.match(instr, /persistent environment lives at `\/opt\/devcon\/env`/);
           assert.match(instr, /Extra mounts inside `sbox`: .*\/mnt\/nvme\/datasets:\/mnt\/nvme\/datasets:ro/);
           assert.match(instr, /ssh sbox '@bg start <job-name> <command>'/);
+          assert.match(instr, /ssh sbox 'devcon-coord lock benchmark/);
           assert.match(instr, /POSIX_FADV_DONTNEED/);
         } finally {
           process.env.HOME = prevHome;

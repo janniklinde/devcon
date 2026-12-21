@@ -365,11 +365,11 @@ function buildCoordAgentInstructions(session: CoordSession): string {
 
 function parseCoordEnvDefault(value: string | undefined): string | undefined {
   if (!value) {
-    return undefined;
+    return COORD_DEFAULT_GROUP;
   }
   const trimmed = value.trim();
   if (!trimmed) {
-    return undefined;
+    return COORD_DEFAULT_GROUP;
   }
   const normalized = trimmed.toLowerCase();
   if (normalized === '0' || normalized === 'false' || normalized === 'no') {
@@ -3644,9 +3644,9 @@ function printHelp(tools: ToolMap): void {
   console.log('  --gpu[=nvidia] Give the container access to all NVIDIA GPUs (requires NVIDIA Container Toolkit)');
   console.log('  --cgroup      Delegate cgroup v2 controllers (memory, io, pids, cpu) into the container for resource-limit experiments');
   console.log('  --no-cgroup   Disable cgroup delegation for this run (default: off; DEVCON_CGROUP=1 makes it the default)');
-  console.log('  --coord[=GROUP] Enable cooperative peer coordination (sessions, board, locks) in GROUP (default: default; DEVCON_COORD=1|GROUP)');
+  console.log('  --coord[=GROUP] Set cooperative peer coordination group (enabled by default in "default"; DEVCON_COORD=0|GROUP)');
   console.log('  --no-coord    Disable peer coordination for this run');
-  console.log('  --label TEXT  Attach a short human-readable label to this coordinated session (requires --coord)');
+  console.log('  --label TEXT  Attach a short human-readable label to this coordinated session');
   console.log('  --web         Run tool inside tmux and expose it through the built-in web terminal');
   console.log('  --web-host HOST Web server bind host (default: 0.0.0.0)');
   console.log('  --web-port PORT Web server port (default: 7682)');
@@ -4433,7 +4433,7 @@ async function main(): Promise<void> {
   }
 
   if (options.label && !options.coordGroup) {
-    throw new Error('--label requires --coord (or DEVCON_COORD).');
+    throw new Error('--label requires peer coordination (cannot be combined with --no-coord or DEVCON_COORD=0).');
   }
   if (options.sshAgent && options.sshTargets.length > 0) {
     throw new Error('Cannot combine --ssh with --ssh-agent: --ssh uses an isolated host-scoped SSH agent so your personal agent keys are not exposed.');

@@ -150,7 +150,11 @@ function loggedRuns() {
 }
 
 try {
-  // 1. Dry run with --coord should print mounts/env vars and NOT create live session files.
+  // 1. Coordination is enabled by default in group "default", and dry-run does not create live session files.
+  const defaultDry = devcon(['--no-env', '--dry-run', 'run', '--', 'true']);
+  assert.match(defaultDry.stdout, /DEVCON_COORD_GROUP=default/);
+  assert.match(defaultDry.stdout, /target=\/usr\/local\/bin\/devcon-coord,readonly/);
+
   const dry = devcon(['--no-env', '--dry-run', '--coord=bench', '--label', 'exp1', 'run', '--', 'true']);
   assert.match(dry.stdout, /target=\/run\/devcon\/coord\/sessions,readonly/);
   assert.match(dry.stdout, /target=\/run\/devcon\/coord\/status/);
@@ -161,10 +165,13 @@ try {
   assert.match(dry.stdout, /DEVCON_SESSION_LABEL=exp1/);
   assert.ok(!fs.existsSync(path.join(coordRoot, 'bench', 'sessions')), 'dry-run must not write session storage');
 
-  // 2. --label without --coord should fail clearly.
-  const badLabel = devcon(['--no-env', '--label', 'orphan', 'run', '--', 'true'], {}, false);
+  // 2. --label with --no-coord (or DEVCON_COORD=0) should fail clearly.
+  const badLabel = devcon(['--no-env', '--no-coord', '--label', 'orphan', 'run', '--', 'true'], {}, false);
   assert.notEqual(badLabel.status, 0);
-  assert.match(badLabel.stderr, /--label requires --coord/);
+  assert.match(badLabel.stderr, /--label requires peer coordination/);
+  const badLabelEnv = devcon(['--no-env', '--label', 'orphan', 'run', '--', 'true'], { DEVCON_COORD: '0' }, false);
+  assert.notEqual(badLabelEnv.status, 0);
+  assert.match(badLabelEnv.stderr, /--label requires peer coordination/);
 
   // 3. DEVCON_COORD=1 in environment must not break administrative commands like "devcon env list".
   devcon(['env', 'list'], { DEVCON_COORD: '1' });
@@ -203,11 +210,28 @@ try {
   assert.deepEqual(fs.readdirSync(path.join(defaultDir, 'status')).filter((f) => f.endsWith('.json')), []);
   assert.deepEqual(fs.readdirSync(path.join(defaultDir, 'locks')).filter((f) => f.endsWith('.json')), []);
 
-  // 5. DEVCON_COORD=custom-group and --no-coord override.
+  // 5. DEVCON_COORD=custom-group, DEVCON_COORD=0, and --no-coord override.
   const fromEnv = devcon(['--no-env', '--dry-run', 'run', '--', 'true'], { DEVCON_COORD: 'gpu-lab' });
   assert.match(fromEnv.stdout, /DEVCON_COORD_GROUP=gpu-lab/);
   const disabled = devcon(['--no-env', '--dry-run', '--no-coord', 'run', '--', 'true'], { DEVCON_COORD: 'gpu-lab' });
   assert.ok(!disabled.stdout.includes('DEVCON_COORD_GROUP='));
+  const disabledByEnv = devcon(['--no-env', '--dry-run', 'run', '--', 'true'], { DEVCON_COORD: '0' });
+  assert.ok(!disabledByEnv.stdout.includes('DEVCON_COORD_GROUP='));
+
+  // 5b. Remote TTL lock mode (DEVCON_COORD_REMOTE=1) persists locks without a host session file.
+  const remoteCoordDir = path.join(coordRoot, 'remote-su02');
+  for (const sub of ['sessions', 'status', 'board', 'locks']) {
+    fs.mkdirSync(path.join(remoteCoordDir, sub), { recursive: true, mode: 0o700 });
+  }
+  const remoteEnv = {
+    DEVCON_COORD_DIR: remoteCoordDir,
+    DEVCON_COORD_GROUP: 'remote-su02',
+    DEVCON_SESSION_ID: 'remote-su02',
+    DEVCON_COORD_REMOTE: '1',
+  };
+  assert.match(runCoordHelper(['lock', 'benchmark', '--ttl', '1h', '--reason', 'OOC sweep'], remoteEnv).stdout, /Acquired lock "benchmark"/);
+  assert.match(runCoordHelper(['locks'], remoteEnv).stdout, /benchmark.*OOC sweep/);
+  assert.match(runCoordHelper(['unlock', 'benchmark'], remoteEnv).stdout, /Released lock "benchmark"/);
 
   // 6. Multi-peer coordination: roster, status, message board, advisory locks, TTL, stale PID pruning, host CLI.
   const groupDir = path.join(coordRoot, 'multi');
