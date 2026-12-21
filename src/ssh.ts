@@ -823,7 +823,7 @@ export async function prepareScopedSshSession(
   }
 }
 
-const DEFAULT_SANDBOX_IMAGE = 'debian:bookworm';
+const DEFAULT_SANDBOX_IMAGE = DEFAULT_DEVCON_IMAGE;
 const DEFAULT_SANDBOX_DIR = '~/devcon';
 const DEFAULT_SANDBOX_PIDS_LIMIT = 512;
 
