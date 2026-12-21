@@ -65,9 +65,55 @@ try {
     assert.ok(!env.some((entry) => entry.includes('s3cret')));
     assert.ok(!env.includes('DEVCON_TEST_UNSET'));
     assert.ok(env.includes('SSH_AUTH_SOCK=/run/devcon/ssh-agent.sock'));
+    assert.ok(env.includes('DEVCON_DOCS=/run/devcon/README.md'));
+    assert.ok(env.includes('DEVCON_SESSION_INFO=/run/devcon/session.json'));
     const mounts = flagValues(args, '--mount');
     assert.ok(mounts.includes(`type=bind,source=${agentSocket},target=/run/devcon/ssh-agent.sock`));
     assert.ok(mounts.includes(`type=bind,source=${shared},target=/workspace/data,readonly`));
+    assert.ok(mounts.includes(`type=bind,source=${path.join(__dirname, '..', 'README.md')},target=/run/devcon/README.md,readonly`));
+    assert.ok(mounts.some((m) => m.endsWith(',target=/run/devcon/session.json,readonly')));
+  }
+
+  // Sanitized session.json exposes active flags without leaking secrets or host paths.
+  {
+    const captureBin = path.join(root, 'capture-bin');
+    const capturedSession = path.join(root, 'captured-session.json');
+    fs.mkdirSync(captureBin, { recursive: true });
+    fs.writeFileSync(path.join(captureBin, 'docker'), `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+for (const arg of args) {
+  if (arg.endsWith(',target=/run/devcon/session.json,readonly')) {
+    const src = arg.slice('type=bind,source='.length, -',target=/run/devcon/session.json,readonly'.length);
+    fs.copyFileSync(src, ${JSON.stringify(capturedSession)});
+  }
+}
+`, { mode: 0o755 });
+    const run = devcon([
+      '--no-env',
+      '--memory', '8G', '--cpus', '2',
+      '--pass-env', 'DEVCON_TEST_SECRET',
+      '--mount', '../shared-data:data:ro',
+      '--local-git',
+      '--network-host',
+      'run', '--', 'echo', 'secret-tool-arg',
+    ], { PATH: `${captureBin}:${process.env.PATH}` });
+    assert.equal(run.status, 0, run.stderr + run.stdout);
+    const rawJson = fs.readFileSync(capturedSession, 'utf8');
+    const info = JSON.parse(rawJson);
+    assert.equal(info.tool, 'run');
+    assert.equal(info.git, 'local');
+    assert.equal(info.networkHost, true);
+    assert.equal(info.memory, '8g');
+    assert.equal(info.cpus, '2');
+    assert.deepEqual(info.passEnvNames, ['DEVCON_TEST_SECRET']);
+    assert.deepEqual(info.mounts, [{ target: '/workspace/data', readOnly: true }]);
+    assert.equal(info.docsPath, '/run/devcon/README.md');
+    // Must never leak env values, host paths, or raw tool args.
+    assert.ok(!rawJson.includes('s3cret'), 'session.json must not contain env var values');
+    assert.ok(!rawJson.includes(shared), 'session.json must not contain host mount source paths');
+    assert.ok(!rawJson.includes(workspace), 'session.json must not contain host cwd path');
+    assert.ok(!rawJson.includes('secret-tool-arg'), 'session.json must not contain raw tool args');
   }
 
   // Invalid values fail before anything launches.

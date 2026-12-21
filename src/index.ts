@@ -193,6 +193,9 @@ const COORD_HELPER_HOST_PATH = path.resolve(__dirname, '..', 'docker', 'devcon',
 const COORD_HELPER_CONTAINER_PATH = '/usr/local/bin/devcon-coord';
 const COORD_CONTAINER_DIR = '/run/devcon/coord';
 const COORD_DEFAULT_GROUP = 'default';
+const DEVCON_DOCS_HOST_PATH = path.resolve(__dirname, '..', 'README.md');
+const DEVCON_DOCS_CONTAINER_PATH = '/run/devcon/README.md';
+const DEVCON_SESSION_INFO_CONTAINER_PATH = '/run/devcon/session.json';
 const ENVIRONMENT_INSTRUCTIONS_CONTAINER_PATH = '/tmp/devcon/environment-instructions.md';
 const DEFAULT_ENVIRONMENT_MAX_BYTES = parsePositiveIntEnv(process.env.DEVCON_ENV_MAX_GB, 10) * 1024 * 1024 * 1024;
 const WORKSPACE_ROOT = '/workspace';
@@ -338,6 +341,13 @@ function buildSharedSkillsAgentInstructions(skillsPath: string): string {
     `Devcon centralizes global agent skills at ${skillsPath}.`,
     'Create, install, update, and remove global skills only in this directory (also available as `$DEVCON_SKILLS_DIR`).',
     'Do not place global skills in harness-specific legacy directories. Repository-local skills continue to use the harness\'s normal project paths.',
+  ].join('\n');
+}
+
+function buildDevconSelfHelpInstructions(): string {
+  return [
+    `Devcon CLI documentation is mounted read-only at ${DEVCON_DOCS_CONTAINER_PATH} (also in \`$DEVCON_DOCS\`), and a sanitized summary of this container's active Devcon flags is at ${DEVCON_SESSION_INFO_CONTAINER_PATH} (\`$DEVCON_SESSION_INFO\`).`,
+    'When the user asks how to use, configure, or relaunch Devcon (e.g. `--ssh`, `--cgroup`, `--gpu`, `--mount`, `--with-git`, `--network-host`, `.devcon.json`), read those files so you give exact, up-to-date commands without guessing.',
   ].join('\n');
 }
 
@@ -4000,6 +4010,7 @@ function buildDockerArgs(options: {
     environmentInstructions,
     coordInstructions,
     options.scopedSshSession?.agentInstructions,
+    buildDevconSelfHelpInstructions(),
   ].filter((instructions): instructions is string => Boolean(instructions)).join('\n\n');
 
   if (agentInstructions) {
@@ -4029,6 +4040,66 @@ function buildDockerArgs(options: {
       : options.tempGit || options.hideGit
         ? 'none'
         : 'readonly';
+
+  if (existsSync(DEVCON_DOCS_HOST_PATH)) {
+    dockerArgs.push('--mount', `type=bind,source=${DEVCON_DOCS_HOST_PATH},target=${DEVCON_DOCS_CONTAINER_PATH},readonly`);
+    dockerArgs.push('-e', `DEVCON_DOCS=${DEVCON_DOCS_CONTAINER_PATH}`);
+  }
+
+  // Expose a sanitized capability summary (never host paths, env values, or --web-password)
+  // so agents can explain how this container was launched and suggest exact relaunch flags.
+  const activePassEnvNames = [...new Set(options.passEnv ?? [])].filter((name) => process.env[name] !== undefined);
+  const gitModeLabel = options.allowGit
+    ? 'with'
+    : options.localGit
+      ? 'local'
+      : options.tempGit
+        ? 'temp'
+        : options.hideGit
+          ? 'none'
+          : 'readonly';
+  const sanitizedSessionInfo = {
+    devconVersion: readPackageVersion(),
+    tool: options.toolName,
+    image: options.image,
+    workspace: workspaceTarget,
+    git: gitModeLabel,
+    env: options.environment ? options.environment.name : false,
+    strict: options.strictSandbox,
+    home: shareHome,
+    homeReadOnly,
+    networkHost: options.networkHost,
+    ipv4: options.forceIpv4 && !options.networkHost,
+    gpu: options.gpu,
+    cgroup: options.cgroup,
+    ...(options.memory ? { memory: options.memory } : {}),
+    ...(options.cpus ? { cpus: options.cpus } : {}),
+    publish: options.networkHost ? [] : [...new Set(options.publish ?? [])],
+    passEnvNames: activePassEnvNames,
+    mounts: resolvedExtraMounts.map((extra) => ({
+      target: extra.containerPath,
+      readOnly: extra.readOnly,
+    })),
+    sshAgent: Boolean(options.sshAgent),
+    ssh: (options.scopedSshSession?.profiles ?? []).map((p) => p.name),
+    ...(options.coordSession
+      ? {
+        coord: {
+          group: options.coordSession.group,
+          sessionId: options.coordSession.sessionId,
+          ...(options.coordSession.label ? { label: options.coordSession.label } : {}),
+        },
+      }
+      : {}),
+    webMode: options.webMode,
+    docsPath: existsSync(DEVCON_DOCS_HOST_PATH) ? DEVCON_DOCS_CONTAINER_PATH : undefined,
+  };
+  const sessionInfoDir = mkdtempSync(path.join(os.tmpdir(), 'devcon-session-info-'));
+  cleanupTargets.push(sessionInfoDir);
+  const sessionInfoPath = path.join(sessionInfoDir, 'session.json');
+  writeFileSync(sessionInfoPath, `${JSON.stringify(sanitizedSessionInfo, null, 2)}\n`, { encoding: 'utf8', mode: 0o644 });
+  dockerArgs.push('--mount', `type=bind,source=${sessionInfoPath},target=${DEVCON_SESSION_INFO_CONTAINER_PATH},readonly`);
+  dockerArgs.push('-e', `DEVCON_SESSION_INFO=${DEVCON_SESSION_INFO_CONTAINER_PATH}`);
   const scanTargets = [
     {
       label: 'workspace',

@@ -556,6 +556,7 @@ Environment toggles:
 ## Security defaults
 
 - Every run masks `.env`, `.env.*`, `.git-credentials`, and `.git/credentials` from the container by mounting empty placeholders after the workspace volume is attached.
+- Devcon mounts its own documentation read-only at `/run/devcon/README.md` (`$DEVCON_DOCS`) and a sanitized summary of the container's active capabilities at `/run/devcon/session.json` (`$DEVCON_SESSION_INFO` — never including host paths, `--web-password`, or env values) so agents can accurately explain how to configure or relaunch Devcon.
 - For a standard checkout with a `.git` directory, Git metadata is mounted read-only by default so `git status`, `git diff`, `git log`, `git blame`, and similar inspection commands work without allowing changes to the host index, refs, or objects. Local `.git/config`, `config.worktree`, hooks, reflogs, submodule metadata, and linked-worktree metadata remain masked.
 - Git receives an isolated global config, no system config, no credential helper, disabled terminal prompting, and the identity `devcon-bot <devcon@example.com>`. The host home remains unmounted unless explicitly shared.
 - Use `--no-git` to hide `.git` completely, `--temp-git` for disposable writable metadata, `--local-git` for writable local commits and checkouts without repository remote configuration, or `--with-git` to expose all host Git metadata.
