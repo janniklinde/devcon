@@ -1,0 +1,731 @@
+#!/usr/bin/env node
+'use strict';
+
+const crypto = require('crypto');
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+
+const COORD_DIR = process.env.DEVCON_COORD_DIR || '/run/devcon/coord';
+const COORD_GROUP = process.env.DEVCON_COORD_GROUP || 'default';
+const IS_HOST = process.env.DEVCON_COORD_HOST === '1';
+const SELF_SESSION_ID = process.env.DEVCON_SESSION_ID || (IS_HOST ? 'host' : 'unknown');
+const SELF_TOOL = process.env.DEVCON_TOOL || (IS_HOST ? 'host' : 'unknown');
+const SELF_WORKSPACE = process.env.DEVCON_COORD_WORKSPACE
+  || (process.env.DEVCON_WORKSPACE ? path.basename(process.env.DEVCON_WORKSPACE) : '');
+const SELF_LABEL = process.env.DEVCON_SESSION_LABEL || '';
+
+const UI_DIR = path.join(COORD_DIR, 'ui');
+const CARDS_DIR = path.join(UI_DIR, 'cards');
+const ASSETS_DIR = path.join(UI_DIR, 'assets');
+const NAMES_DIR = path.join(UI_DIR, 'names');
+const SERVER_INFO_FILE = path.join(COORD_DIR, 'dashboard', 'server.json');
+
+const HEARTBEAT_TTL_MS = 45 * 1000;
+const MAX_CARDS = 200;
+const MAX_CMD_BYTES = 256 * 1024;
+const MAX_MARKDOWN_BYTES = 512 * 1024;
+const MAX_HTML_BYTES = 2 * 1024 * 1024;
+const MAX_ASSET_BYTES = 10 * 1024 * 1024;
+const MAX_TITLE_CHARS = 140;
+const MAX_NOTE_CHARS = 1000;
+const MAX_TARGET_CHARS = 64;
+const MAX_NAME_CHARS = 80;
+
+const IMAGE_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
+function usageError(message) {
+  console.error(message);
+  process.exit(2);
+}
+
+function safeReadJson(filePath) {
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+function atomicWriteJson(filePath, data) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  fs.writeFileSync(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+function isHostPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+function readDashboardStatus() {
+  const info = safeReadJson(SERVER_INFO_FILE);
+  if (!info || typeof info.url !== 'string') {
+    return { running: false };
+  }
+  const heartbeatMs = Date.parse(info.heartbeatAt || info.startedAt || '');
+  if (!Number.isFinite(heartbeatMs) || (Date.now() - heartbeatMs) > HEARTBEAT_TTL_MS) {
+    return { running: false };
+  }
+  if (IS_HOST && Number.isInteger(info.pid) && !isHostPidAlive(info.pid)) {
+    return { running: false };
+  }
+  return {
+    running: true,
+    url: info.url,
+    host: info.host,
+    port: info.port,
+    group: info.group || COORD_GROUP,
+    startedAt: info.startedAt,
+    heartbeatAt: info.heartbeatAt,
+  };
+}
+
+function readStdinIfPiped() {
+  if (process.stdin.isTTY) {
+    return '';
+  }
+  return fs.readFileSync(0, 'utf8');
+}
+
+function normalizeTextInput(raw) {
+  return String(raw).replace(/\r\n/g, '\n').replace(/\n+$/, '');
+}
+
+function validateCardId(id) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(id)) {
+    usageError(`Invalid card ID "${id}". Use 1-81 characters: letters, numbers, dot, underscore, or dash.`);
+  }
+}
+
+function sanitizeOptionalString(value, maxChars, label) {
+  if (value === undefined || value === null) return undefined;
+  const trimmed = String(value).trim();
+  if (!trimmed) return undefined;
+  if (trimmed.length > maxChars) {
+    usageError(`${label} exceeds ${maxChars} characters.`);
+  }
+  return trimmed;
+}
+
+function normalizeSessionName(raw) {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (cleaned.length <= MAX_NAME_CHARS) return cleaned;
+  return `${cleaned.slice(0, MAX_NAME_CHARS - 1).trimEnd()}…`;
+}
+
+function nameFilePath(sessionId) {
+  return path.join(NAMES_DIR, `${sessionId}.json`);
+}
+
+function readSessionNameRecord(sessionId) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(sessionId)) return null;
+  const data = safeReadJson(nameFilePath(sessionId));
+  if (!data || typeof data.name !== 'string' || !data.name.trim()) return null;
+  return data;
+}
+
+function writeSessionNameRecord(sessionId, name, setBy) {
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(sessionId)) return;
+  fs.mkdirSync(NAMES_DIR, { recursive: true });
+  atomicWriteJson(nameFilePath(sessionId), {
+    sessionId,
+    name,
+    setBy,
+    updatedAt: new Date().toISOString(),
+  });
+}
+
+function detectAntigravityConversationTitle() {
+  const addr = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  const convId = process.env.ANTIGRAVITY_CONVERSATION_ID;
+  if (!addr || !csrf || !convId) {
+    return Promise.resolve('');
+  }
+  const sep = addr.lastIndexOf(':');
+  if (sep <= 0) return Promise.resolve('');
+  const hostname = addr.slice(0, sep).replace(/^\[|\]$/g, '');
+  const port = Number(addr.slice(sep + 1));
+  if (!hostname || !Number.isInteger(port) || port <= 0) return Promise.resolve('');
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+    const payload = JSON.stringify({ conversationId: convId });
+    const req = http.request(
+      {
+        hostname,
+        port,
+        path: '/product.v1.ConversationService/GetConversation',
+        method: 'POST',
+        timeout: 500,
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+          'Connect-Protocol-Version': '1',
+          'x-antigravity-csrf-token': csrf,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          if (res.statusCode !== 200) return done('');
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            const conv = parsed.conversation || parsed;
+            const candidate =
+              (conv.annotations && conv.annotations.title)
+              || (conv.metadata && conv.metadata.title)
+              || (conv.state && conv.state.summary)
+              || '';
+            done(normalizeSessionName(candidate));
+          } catch {
+            done('');
+          }
+        });
+      }
+    );
+    req.on('timeout', () => {
+      req.destroy();
+      done('');
+    });
+    req.on('error', () => done(''));
+    req.write(payload);
+    req.end();
+  });
+}
+
+async function resolveSessionDisplayName() {
+  const existing = readSessionNameRecord(SELF_SESSION_ID);
+  if (existing && existing.name) {
+    return existing.name;
+  }
+  if (SELF_LABEL) {
+    return SELF_LABEL;
+  }
+  const envCandidate = normalizeSessionName(
+    process.env.DEVCON_SESSION_NAME || process.env.CLAUDE_SESSION_NAME || ''
+  );
+  if (envCandidate) {
+    writeSessionNameRecord(SELF_SESSION_ID, envCandidate, 'auto');
+    return envCandidate;
+  }
+  const agyTitle = await detectAntigravityConversationTitle();
+  if (agyTitle) {
+    writeSessionNameRecord(SELF_SESSION_ID, agyTitle, 'auto');
+    return agyTitle;
+  }
+  return undefined;
+}
+
+function createCardId() {
+  const ts = Date.now().toString(36).padStart(9, '0');
+  const rand = crypto.randomBytes(3).toString('hex');
+  return `${ts}-${rand}`;
+}
+
+function cardSortKey(card) {
+  return String(card.updatedAt || card.createdAt || '');
+}
+
+function readAllCards() {
+  if (!fs.existsSync(CARDS_DIR)) return [];
+  const cards = [];
+  for (const name of fs.readdirSync(CARDS_DIR)) {
+    if (!name.endsWith('.json') || name.startsWith('.')) continue;
+    const data = safeReadJson(path.join(CARDS_DIR, name));
+    if (!data || typeof data.id !== 'string' || typeof data.type !== 'string') continue;
+    cards.push(data);
+  }
+  cards.sort((a, b) => cardSortKey(b).localeCompare(cardSortKey(a)) || String(b.id).localeCompare(String(a.id)));
+  return cards;
+}
+
+function removeAssetFile(assetName) {
+  if (typeof assetName === 'string' && /^[A-Za-z0-9._-]+$/.test(assetName)) {
+    try {
+      fs.rmSync(path.join(ASSETS_DIR, assetName), { force: true });
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function removeCardAndAsset(card) {
+  try {
+    fs.rmSync(path.join(CARDS_DIR, `${card.id}.json`), { force: true });
+  } catch {
+    // ignore
+  }
+  if (card && card.asset) {
+    removeAssetFile(card.asset);
+  }
+}
+
+function pruneOldCards() {
+  const cards = readAllCards();
+  if (cards.length <= MAX_CARDS) return;
+  for (const oldCard of cards.slice(MAX_CARDS)) {
+    removeCardAndAsset(oldCard);
+  }
+}
+
+async function publishCard(partial) {
+  fs.mkdirSync(CARDS_DIR, { recursive: true });
+  const id = partial.id || createCardId();
+  const cardPath = path.join(CARDS_DIR, `${id}.json`);
+  const existing = safeReadJson(cardPath);
+  const now = new Date().toISOString();
+  const sessionName = await resolveSessionDisplayName();
+
+  if (existing && existing.asset && existing.asset !== partial.asset) {
+    removeAssetFile(existing.asset);
+  }
+
+  const card = {
+    id,
+    type: partial.type,
+    title: partial.title,
+    note: partial.note,
+    target: partial.target,
+    content: partial.content,
+    asset: partial.asset,
+    mimeType: partial.mimeType,
+    bytes: partial.bytes,
+    originalName: partial.originalName,
+    height: partial.height,
+    createdAt: existing && existing.createdAt ? existing.createdAt : now,
+    updatedAt: existing ? now : undefined,
+    sessionId: SELF_SESSION_ID,
+    sessionName: sessionName || undefined,
+    tool: SELF_TOOL,
+    workspace: SELF_WORKSPACE || undefined,
+    label: SELF_LABEL || undefined,
+    group: COORD_GROUP,
+  };
+  for (const key of Object.keys(card)) {
+    if (card[key] === undefined) {
+      delete card[key];
+    }
+  }
+  atomicWriteJson(cardPath, card);
+  pruneOldCards();
+  return { card, replaced: Boolean(existing) };
+}
+
+function parseCommonFlags(args, extraFlags = {}) {
+  const opts = {
+    id: undefined,
+    title: undefined,
+    target: undefined,
+    note: undefined,
+    file: undefined,
+    height: undefined,
+    json: false,
+    force: false,
+    type: undefined,
+    limit: undefined,
+    sessionOnly: false,
+    positional: [],
+  };
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === '--') {
+      opts.positional.push(...args.slice(i + 1));
+      break;
+    }
+    if (arg === '--json') {
+      opts.json = true;
+      continue;
+    }
+    if (arg === '--force') {
+      opts.force = true;
+      continue;
+    }
+    if (arg === '--session') {
+      opts.sessionOnly = true;
+      continue;
+    }
+    const takeValue = (flagName) => {
+      const next = args[i + 1];
+      if (next === undefined) usageError(`${flagName} requires a value.`);
+      i += 1;
+      return next;
+    };
+    if (arg === '--id' || arg.startsWith('--id=')) {
+      opts.id = arg === '--id' ? takeValue('--id') : arg.slice('--id='.length);
+      validateCardId(opts.id);
+      continue;
+    }
+    if (arg === '--title' || arg.startsWith('--title=')) {
+      opts.title = arg === '--title' ? takeValue('--title') : arg.slice('--title='.length);
+      continue;
+    }
+    if (arg === '--target' || arg.startsWith('--target=')) {
+      opts.target = arg === '--target' ? takeValue('--target') : arg.slice('--target='.length);
+      continue;
+    }
+    if (arg === '--note' || arg.startsWith('--note=')) {
+      opts.note = arg === '--note' ? takeValue('--note') : arg.slice('--note='.length);
+      continue;
+    }
+    if (arg === '--file' || arg === '-f' || arg.startsWith('--file=')) {
+      opts.file = (arg === '--file' || arg === '-f') ? takeValue(arg) : arg.slice('--file='.length);
+      continue;
+    }
+    if (extraFlags.height && (arg === '--height' || arg.startsWith('--height='))) {
+      opts.height = arg === '--height' ? takeValue('--height') : arg.slice('--height='.length);
+      continue;
+    }
+    if (extraFlags.list && (arg === '--type' || arg.startsWith('--type='))) {
+      opts.type = arg === '--type' ? takeValue('--type') : arg.slice('--type='.length);
+      continue;
+    }
+    if (extraFlags.list && (arg === '--limit' || arg.startsWith('--limit='))) {
+      opts.limit = arg === '--limit' ? takeValue('--limit') : arg.slice('--limit='.length);
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      usageError(`Unknown flag "${arg}". Run "devcon-ui --help" for usage.`);
+    }
+    opts.positional.push(arg);
+  }
+  return opts;
+}
+
+function readContentFromOptions(opts, label, maxBytes) {
+  let content = '';
+  if (opts.file) {
+    if (!fs.existsSync(opts.file)) {
+      usageError(`File not found: ${opts.file}`);
+    }
+    const stat = fs.statSync(opts.file);
+    if (!stat.isFile()) {
+      usageError(`Not a regular file: ${opts.file}`);
+    }
+    if (stat.size > maxBytes) {
+      usageError(`${label} exceeds ${Math.round(maxBytes / 1024)} KiB limit.`);
+    }
+    content = fs.readFileSync(opts.file, 'utf8');
+  } else if (opts.positional.length > 0) {
+    content = opts.positional.join(' ');
+  } else {
+    content = readStdinIfPiped();
+  }
+  const normalized = normalizeTextInput(content);
+  if (!normalized.trim()) {
+    usageError(`${label} content is empty. Pass text, --file <path>, or pipe via stdin.`);
+  }
+  if (Buffer.byteLength(normalized, 'utf8') > maxBytes) {
+    usageError(`${label} exceeds ${Math.round(maxBytes / 1024)} KiB limit.`);
+  }
+  return normalized;
+}
+
+function printPublished(result, asJson) {
+  const { card, replaced } = result;
+  const status = readDashboardStatus();
+  if (asJson) {
+    console.log(JSON.stringify({ card, replaced, dashboard: status }, null, 2));
+    return;
+  }
+  const verb = replaced ? 'Updated' : 'Published';
+  const suffix = status.running ? ` (${status.url})` : ' (saved for when devcon dashboard is opened)';
+  console.log(`${verb} ${card.type} card ${card.id}${suffix}`);
+}
+
+function handleStatus(args) {
+  const opts = parseCommonFlags(args);
+  const status = readDashboardStatus();
+  if (opts.json) {
+    console.log(JSON.stringify(status, null, 2));
+  } else if (status.running) {
+    console.log(`running ${status.url}`);
+  } else {
+    console.log('stopped');
+  }
+  process.exit(status.running ? 0 : 1);
+}
+
+async function handleSetName(args) {
+  const opts = parseCommonFlags(args);
+  const raw = opts.positional.join(' ') || readStdinIfPiped();
+  const name = normalizeSessionName(raw);
+  if (!name) {
+    usageError('Usage: devcon-ui set-name "<human-readable session name>"');
+  }
+  const existing = readSessionNameRecord(SELF_SESSION_ID);
+  if (existing && existing.setBy === 'user' && !opts.force) {
+    if (opts.json) {
+      console.log(JSON.stringify({ sessionId: SELF_SESSION_ID, name: existing.name, keptUserName: true }, null, 2));
+    } else {
+      console.log(`Session name is customized by user ("${existing.name}"); keeping user name.`);
+    }
+    return;
+  }
+  const setBy = IS_HOST ? 'user' : 'agent';
+  writeSessionNameRecord(SELF_SESSION_ID, name, setBy);
+  if (opts.json) {
+    console.log(JSON.stringify({ sessionId: SELF_SESSION_ID, name, setBy }, null, 2));
+  } else {
+    console.log(`Session name set to "${name}".`);
+  }
+}
+
+async function handleGetName(args) {
+  const opts = parseCommonFlags(args);
+  const name = await resolveSessionDisplayName();
+  const fallback = [SELF_WORKSPACE, SELF_TOOL].filter(Boolean).join(' · ') || SELF_SESSION_ID;
+  const resolved = name || fallback;
+  if (opts.json) {
+    const rec = readSessionNameRecord(SELF_SESSION_ID);
+    console.log(JSON.stringify({ sessionId: SELF_SESSION_ID, name: resolved, setBy: rec ? rec.setBy : 'fallback' }, null, 2));
+  } else {
+    console.log(resolved);
+  }
+}
+
+async function handleCmd(args) {
+  const opts = parseCommonFlags(args);
+  const content = readContentFromOptions(opts, 'Command', MAX_CMD_BYTES);
+  const result = await publishCard({
+    id: opts.id,
+    type: 'cmd',
+    title: sanitizeOptionalString(opts.title, MAX_TITLE_CHARS, 'Title'),
+    target: sanitizeOptionalString(opts.target, MAX_TARGET_CHARS, 'Target') || 'host',
+    note: sanitizeOptionalString(opts.note, MAX_NOTE_CHARS, 'Note'),
+    content,
+  });
+  printPublished(result, opts.json);
+}
+
+async function handleMarkdown(args) {
+  const opts = parseCommonFlags(args);
+  const content = readContentFromOptions(opts, 'Markdown', MAX_MARKDOWN_BYTES);
+  const result = await publishCard({
+    id: opts.id,
+    type: 'markdown',
+    title: sanitizeOptionalString(opts.title, MAX_TITLE_CHARS, 'Title'),
+    target: sanitizeOptionalString(opts.target, MAX_TARGET_CHARS, 'Target'),
+    note: sanitizeOptionalString(opts.note, MAX_NOTE_CHARS, 'Note'),
+    content,
+  });
+  printPublished(result, opts.json);
+}
+
+async function handlePlot(args) {
+  const opts = parseCommonFlags(args);
+  const imagePath = opts.file || opts.positional[0];
+  if (!imagePath) {
+    usageError('Usage: devcon-ui plot <image-path> [--id slug] [--title "..."] [--note "..."]');
+  }
+  if (!fs.existsSync(imagePath)) {
+    usageError(`Image file not found: ${imagePath}`);
+  }
+  const stat = fs.statSync(imagePath);
+  if (!stat.isFile()) {
+    usageError(`Not a regular file: ${imagePath}`);
+  }
+  if (stat.size <= 0 || stat.size > MAX_ASSET_BYTES) {
+    usageError(`Image file must be between 1 byte and ${Math.round(MAX_ASSET_BYTES / (1024 * 1024))} MiB.`);
+  }
+  const ext = path.extname(imagePath).toLowerCase();
+  const mimeType = IMAGE_MIME_BY_EXT[ext];
+  if (!mimeType) {
+    usageError(`Unsupported image extension "${ext}". Supported: ${Object.keys(IMAGE_MIME_BY_EXT).join(', ')}.`);
+  }
+
+  fs.mkdirSync(ASSETS_DIR, { recursive: true });
+  const id = opts.id || createCardId();
+  const cacheBust = crypto.randomBytes(3).toString('hex');
+  const assetName = `${id}-${cacheBust}${ext}`;
+  const tmpAsset = path.join(ASSETS_DIR, `.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  fs.copyFileSync(imagePath, tmpAsset);
+  fs.renameSync(tmpAsset, path.join(ASSETS_DIR, assetName));
+
+  const result = await publishCard({
+    id,
+    type: 'plot',
+    title: sanitizeOptionalString(opts.title, MAX_TITLE_CHARS, 'Title') || path.basename(imagePath),
+    target: sanitizeOptionalString(opts.target, MAX_TARGET_CHARS, 'Target'),
+    note: sanitizeOptionalString(opts.note, MAX_NOTE_CHARS, 'Note'),
+    asset: assetName,
+    mimeType,
+    bytes: stat.size,
+    originalName: path.basename(imagePath),
+  });
+  printPublished(result, opts.json);
+}
+
+async function handleHtml(args) {
+  const opts = parseCommonFlags(args, { height: true });
+  let height = 420;
+  if (opts.height !== undefined) {
+    const parsed = Number.parseInt(opts.height, 10);
+    if (!Number.isFinite(parsed) || parsed < 120 || parsed > 2000) {
+      usageError('--height must be an integer between 120 and 2000.');
+    }
+    height = parsed;
+  }
+  const content = readContentFromOptions(opts, 'HTML', MAX_HTML_BYTES);
+  const result = await publishCard({
+    id: opts.id,
+    type: 'html',
+    title: sanitizeOptionalString(opts.title, MAX_TITLE_CHARS, 'Title'),
+    target: sanitizeOptionalString(opts.target, MAX_TARGET_CHARS, 'Target'),
+    note: sanitizeOptionalString(opts.note, MAX_NOTE_CHARS, 'Note'),
+    content,
+    height,
+  });
+  printPublished(result, opts.json);
+}
+
+function handleList(args) {
+  const opts = parseCommonFlags(args, { list: true });
+  let cards = readAllCards();
+  if (opts.type) {
+    cards = cards.filter((c) => c.type === opts.type);
+  }
+  if (opts.sessionOnly) {
+    cards = cards.filter((c) => c.sessionId === SELF_SESSION_ID);
+  }
+  const limit = opts.limit ? Math.max(1, Number.parseInt(opts.limit, 10) || 20) : 30;
+  cards = cards.slice(0, limit);
+  if (opts.json) {
+    console.log(JSON.stringify(cards, null, 2));
+    return;
+  }
+  if (cards.length === 0) {
+    console.log('No cards published.');
+    return;
+  }
+  for (const card of cards) {
+    const title = card.title || (card.type === 'cmd' ? String(card.content || '').split('\n')[0].slice(0, 60) : card.id);
+    const target = card.target ? ` [${card.target}]` : '';
+    const who = card.sessionName || card.sessionId;
+    console.log(`${card.id}  ${card.type.padEnd(8)}  ${who}${target}  ${title}`);
+  }
+}
+
+function handleDelete(args) {
+  const id = args[0];
+  if (!id) usageError('Usage: devcon-ui delete <card-id>');
+  validateCardId(id);
+  const cardPath = path.join(CARDS_DIR, `${id}.json`);
+  const card = safeReadJson(cardPath);
+  if (!card) {
+    console.error(`Card "${id}" not found.`);
+    process.exit(1);
+  }
+  removeCardAndAsset(card);
+  console.log(`Deleted card ${id}.`);
+}
+
+function handleClear(args) {
+  const opts = parseCommonFlags(args);
+  const cards = readAllCards();
+  let removed = 0;
+  for (const card of cards) {
+    if (opts.sessionOnly && card.sessionId !== SELF_SESSION_ID) continue;
+    removeCardAndAsset(card);
+    removed += 1;
+  }
+  console.log(`Cleared ${removed} card(s).`);
+}
+
+function printHelp() {
+  console.log([
+    'Usage: devcon-ui <command> [options]',
+    '',
+    'Commands:',
+    '  status [--json]                                Check if devcon dashboard is running (exit 0=running, 1=stopped)',
+    '  set-name "<name>" [--json]                     Set a human-readable display name for this session',
+    '  get-name [--json]                              Show current resolved display name (auto-detects session title)',
+    '  cmd [command] [--id slug] [--title T] [--target H] [--note N] [--file F]',
+    '                                                 Publish/update a clean copyable command (reads stdin if piped)',
+    '  markdown [text] [--id slug] [--title T] [--note N] [--file F]',
+    '                                                 Publish/update a Markdown/table card (only when dashboard runs)',
+    '  plot <image> [--id slug] [--title T] [--note N]',
+    '                                                 Publish/update a PNG/SVG/JPG/WebP plot (only when dashboard runs)',
+    '  html [--id slug] [--title T] [--height 420] [--file F]',
+    '                                                 Publish/update a sandboxed HTML widget (reads stdin or --file)',
+    '  list [--type cmd|markdown|plot|html] [--session] [--limit N] [--json]',
+    '  delete <card-id>                               Delete a published card (clean up temporary visuals when done)',
+    '  clear [--session]                              Clear published cards (all or current session)',
+  ].join('\n'));
+}
+
+async function main() {
+  const [, , subcommand, ...rest] = process.argv;
+  switch (subcommand) {
+    case undefined:
+    case '--help':
+    case '-h':
+    case 'help':
+      printHelp();
+      break;
+    case 'status':
+      handleStatus(rest);
+      break;
+    case 'set-name':
+    case 'rename':
+      await handleSetName(rest);
+      break;
+    case 'get-name':
+      await handleGetName(rest);
+      break;
+    case 'cmd':
+      await handleCmd(rest);
+      break;
+    case 'markdown':
+    case 'md':
+      await handleMarkdown(rest);
+      break;
+    case 'plot':
+    case 'image':
+      await handlePlot(rest);
+      break;
+    case 'html':
+      await handleHtml(rest);
+      break;
+    case 'list':
+    case 'ls':
+      handleList(rest);
+      break;
+    case 'delete':
+    case 'rm':
+      handleDelete(rest);
+      break;
+    case 'clear':
+      handleClear(rest);
+      break;
+    default:
+      usageError(`Unknown command "${subcommand}". Run "devcon-ui --help" for usage.`);
+  }
+}
+
+main().catch((err) => {
+  console.error(err instanceof Error ? err.message : String(err));
+  process.exit(1);
+});

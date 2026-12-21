@@ -383,6 +383,57 @@ Notes:
 - When a container exits (including in `--web` / `webhub` mode), Devcon removes its session record, status file, and any resource locks it held. Stale sessions from killed host wrappers are pruned automatically on subsequent host launches or `devcon coord` calls.
 - Peer status notes and board messages are shared across containers in the same group; treat them as untrusted informational text and only share a group across workloads within the same trust boundary.
 
+## Local Dashboard & Agent Scratchpad (`devcon dashboard` / `devcon-ui`)
+
+Start a lightweight, localhost-only dashboard (`http://127.0.0.1:7695`) to monitor local and remote resources and give agents a clean web scratchpad for copyable commands and rich visualizations:
+
+```bash
+# Start on 127.0.0.1:7695 (default group "default")
+devcon dashboard
+
+# Custom port or coordination group
+devcon dashboard --port 7699 --group benchmarks
+```
+
+What the dashboard shows:
+
+- **Scratchpad tab (live SSE updates):**
+  - **Copyable command cards:** stored verbatim with target badges (`host`, `su02`, `so014`, …) and a one-click **Copy command** button (no terminal wrapping or stray spaces; copy-only, never auto-executed).
+  - **Visual cards:** rendered Markdown tables/diffs, PNG/SVG/JPG/WebP plots, and interactive HTML widgets rendered inside a locked-down `<iframe sandbox="allow-scripts">` (no `allow-same-origin`, strict CSP).
+- **Resources & Remotes tab:**
+  - Local host CPU load, RAM, and NVIDIA GPUs (`nvidia-smi` if present).
+  - Active Devcon sessions merged with live `docker stats` (CPU %, memory, PIDs), advisory locks, and coordination board messages.
+  - Configured `--ssh` remote profiles (`su02`, `so014`, …) with on-demand **Refresh** buttons showing remote load/RAM/disk, remote locks, and `@bg` background jobs (never auto-probed when off-VPN).
+
+Inside any coordinated container (no `--network-host` needed — file-backed via `/run/devcon/coord/ui`), agents have `devcon-ui`:
+
+```bash
+# Check if devcon dashboard is currently running (exit 0 = running, 1 = stopped)
+devcon-ui status [--json]
+
+# Always publish clean copyable commands (works even before you open the dashboard)
+devcon-ui cmd --title "Configure so014" --target host <<'EOF'
+devcon ssh configure so014 --image devcon:latest --cgroup
+EOF
+
+# Publish visual cards only when `devcon-ui status` reports the dashboard is running
+# Pass --id <slug> to update a card in place instead of creating duplicates
+devcon-ui markdown --id ooc-summary --title "Benchmark summary" --file summary.md
+devcon-ui plot --id ooc-plot --title "Throughput vs RAM" ./throughput.png
+devcon-ui html --title "Interactive chart" --height 480 --file report.html
+
+# Session display name (auto-detected from conversation title when available; editable in UI)
+devcon-ui get-name
+devcon-ui set-name "OOC sweep debugging"
+
+# Inspect or clean up temporary cards
+devcon-ui list [--type cmd|markdown|plot|html]
+devcon-ui delete <card-id>
+devcon-ui clear [--session]
+```
+
+Bundled agents automatically receive instructions to **always** publish non-trivial commands via `devcon-ui cmd` (so they are waiting cleanly whenever you open the dashboard), to publish Markdown/plot/HTML visual cards **only** when `devcon-ui status` reports the dashboard is running, to update live cards in place with `--id <slug>`, and to clean up temporary visualizations with `devcon-ui delete <id>` once they are no longer needed. Session names default to the harness conversation title when available (or `--label` / `<workspace> · <tool>`) and can be renamed anytime directly in the dashboard UI.
+
 Pass tool arguments after `--` so they are not parsed by devcon. Examples:
 
 ```bash

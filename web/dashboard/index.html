@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Devcon Dashboard</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="brand">devcon</span>
+        <span class="brand-sub">dashboard</span>
+        <span id="groupBadge" class="pill pill-muted">group: default</span>
+        <span id="liveIndicator" class="live-dot" title="Event stream status">connecting</span>
+      </div>
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="scratchpad" role="tab" aria-selected="true">
+          Scratchpad <span id="tabScratchCount" class="tab-count">0</span>
+        </button>
+        <button class="tab" data-tab="resources" role="tab" aria-selected="false">
+          Resources &amp; Remotes <span id="tabSessionCount" class="tab-count">0</span>
+        </button>
+      </nav>
+      <div class="topbar-right">
+        <button id="refreshAllBtn" class="btn btn-ghost" title="Refresh local metrics">Refresh</button>
+      </div>
+    </header>
+
+    <section id="summaryStrip" class="summary-strip" aria-label="Local host summary">
+      <div class="metric-chip">
+        <span class="metric-label">Host</span>
+        <span id="sumHost" class="metric-value">—</span>
+      </div>
+      <div class="metric-chip">
+        <span class="metric-label">Load</span>
+        <span id="sumLoad" class="metric-value">—</span>
+      </div>
+      <div class="metric-chip">
+        <span class="metric-label">RAM</span>
+        <span id="sumMem" class="metric-value">—</span>
+      </div>
+      <div id="sumGpuWrap" class="metric-chip hidden">
+        <span class="metric-label">GPU</span>
+        <span id="sumGpu" class="metric-value">—</span>
+      </div>
+      <div class="metric-chip">
+        <span class="metric-label">Sessions</span>
+        <span id="sumSessions" class="metric-value">0</span>
+      </div>
+      <div class="metric-chip">
+        <span class="metric-label">Locks</span>
+        <span id="sumLocks" class="metric-value">0</span>
+      </div>
+    </section>
+
+    <main class="container">
+      <!-- Scratchpad Panel -->
+      <section id="panel-scratchpad" class="panel active">
+        <div class="toolbar">
+          <div class="filter-group" role="group" aria-label="Card filter">
+            <button class="filter-btn active" data-filter="all">All</button>
+            <button class="filter-btn" data-filter="cmd">Commands</button>
+            <button class="filter-btn" data-filter="visual">Visuals</button>
+          </div>
+          <div class="toolbar-right">
+            <select id="sessionFilter" class="input select" aria-label="Filter by session">
+              <option value="">All sessions</option>
+            </select>
+            <input id="searchInput" class="input search" type="search" placeholder="Filter cards…" />
+            <button id="clearCardsBtn" class="btn btn-danger-ghost">Clear all</button>
+          </div>
+        </div>
+
+        <div id="cardsList" class="cards-list"></div>
+      </section>
+
+      <!-- Resources & Remotes Panel -->
+      <section id="panel-resources" class="panel">
+        <div class="grid-2">
+          <div class="panel-card">
+            <div class="panel-card-header">
+              <h2>Local Host</h2>
+              <span id="hostUptime" class="muted small"></span>
+            </div>
+            <div id="hostDetails" class="host-details"></div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-card-header">
+              <h2>Advisory Locks</h2>
+              <span id="locksCount" class="pill pill-muted">0</span>
+            </div>
+            <div id="locksList"></div>
+          </div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-header">
+            <h2>Active Devcon Sessions &amp; Containers</h2>
+            <span id="containersNote" class="muted small"></span>
+          </div>
+          <div id="sessionsList"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-header">
+            <h2>Remote SSH Sandboxes</h2>
+            <div class="header-actions">
+              <span class="muted small">Probed on demand (safe off-VPN)</span>
+              <button id="refreshRemotesBtn" class="btn btn-primary">Refresh all remotes</button>
+            </div>
+          </div>
+          <div id="remotesList"></div>
+        </div>
+
+        <div class="panel-card">
+          <div class="panel-card-header">
+            <h2>Coordination Board</h2>
+            <span id="boardCount" class="pill pill-muted">0</span>
+          </div>
+          <div id="boardList"></div>
+        </div>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
