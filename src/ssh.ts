@@ -896,8 +896,8 @@ function validateSandboxNetwork(raw: string): string {
 
 function validateSandboxMount(raw: string): string {
   const trimmed = raw.trim();
-  if (/[\s\x00-\x1f\x7f"'`\\$;]/.test(trimmed)) {
-    throw new Error(`Invalid --mount "${raw}": whitespace, quotes, and shell metacharacters are not allowed.`);
+  if (/[\s\x00-\x1f\x7f"'`\\$;,]/.test(trimmed)) {
+    throw new Error(`Invalid --mount "${raw}": whitespace, commas, quotes, and shell metacharacters are not allowed.`);
   }
   const parts = trimmed.split(':');
   // Shorthand: /mnt/nvme/exp[:ro|:rw] mounts at the same path inside the container.
@@ -926,6 +926,14 @@ function validateSandboxMount(raw: string): string {
     throw new Error(`Invalid --mount "${raw}": mode must be "ro" or "rw".`);
   }
   return trimmed;
+}
+
+function parseSandboxMountSpec(spec: string): { source: string; target: string; readOnly: boolean } {
+  const parts = spec.split(':');
+  const source = parts[0];
+  const target = parts[1];
+  const readOnly = parts[2] === 'ro';
+  return { source, target, readOnly };
 }
 
 function resolveSandboxConfig(profile: SshProfile, overrides: SandboxOptionOverrides): SshSandboxConfig {
@@ -1070,8 +1078,19 @@ function buildRemoteSandboxSetupScript(
   if (sandbox.network) {
     extraDockerFlags.push(`--network=${shellQuote(sandbox.network)}`);
   }
+  const ensureWritableMountLines: string[] = [];
   for (const mount of sandbox.mounts) {
-    extraDockerFlags.push('-v', shellQuote(mount));
+    const parsed = parseSandboxMountSpec(mount);
+    const srcExpr = parsed.source === '~' || parsed.source.startsWith('~/')
+      ? `"$HOME${parsed.source.substring(1)}"`
+      : shellQuote(parsed.source);
+    const mountSpec = `type=bind,source=${parsed.source === '~' || parsed.source.startsWith('~/') ? `$HOME${parsed.source.substring(1)}` : parsed.source},target=${parsed.target}${parsed.readOnly ? ',readonly' : ''}`;
+    extraDockerFlags.push('--mount', parsed.source === '~' || parsed.source.startsWith('~/') ? `"${mountSpec}"` : shellQuote(mountSpec));
+    if (!parsed.readOnly) {
+      // Pre-create writable mount sources as the non-root SSH user (never let dockerd create root:root dirs,
+      // especially on tmpfs paths like /dev/shm/... that reset on reboot).
+      ensureWritableMountLines.push(`[ -e ${srcExpr} ] || mkdir -p ${srcExpr}`);
+    }
   }
   const extraFlagsSnippet = extraDockerFlags.length > 0
     ? ` \\\n    ${extraDockerFlags.join(' ')}`
@@ -1137,6 +1156,7 @@ function buildRemoteSandboxSetupScript(
     'fi',
     '',
     'mkdir -p "$BASE_DIR" "$WORK_DIR" "$ENV_DIR" "$COORD_DIR/sessions" "$COORD_DIR/status" "$COORD_DIR/board" "$COORD_DIR/locks"',
+    ...ensureWritableMountLines,
   ];
 
   if (envHelperB64) {
@@ -1287,6 +1307,7 @@ function buildRemoteSandboxSetupScript(
       '  printf \'BOOTSTRAP=%s\\n\' "$(printf "\'%s\'" "$(printf \'%s\' "$BOOTSTRAP_PATH" | sed "s/\'/\'\\\\\'\'/g")")"',
       "  cat <<'DEVCON_GATE_CGROUP_FN_HEAD'",
       'mkdir -p "$WORK" "$ENV_DIR" "$COORD_DIR/sessions" "$COORD_DIR/status" "$COORD_DIR/board" "$COORD_DIR/locks"',
+      ...ensureWritableMountLines,
       '',
       'if [ -z "${SSH_ORIGINAL_COMMAND:-}" ]; then',
       '  echo "Interactive shells are disabled; pass a command." >&2',
@@ -1309,17 +1330,17 @@ function buildRemoteSandboxSetupScript(
       "  cat <<'DEVCON_GATE_CGROUP_FN_MID'",
       '    -u 0:0 \\',
       `    -e DEVCON_CGROUP_DIR=${REMOTE_CGROUP_DELEGATED_DIR} \\`,
-      '    -v "$BOOTSTRAP:/tmp/devcon-cgroup-bootstrap.sh:ro" \\',
+      '    --mount "type=bind,source=$BOOTSTRAP,target=/tmp/devcon-cgroup-bootstrap.sh,readonly" \\',
       '    --entrypoint /tmp/devcon-cgroup-bootstrap.sh \\',
       ...envFlagsLines,
       'DEVCON_GATE_CGROUP_FN_MID',
       `  printf '    --pids-limit=%s%s \\\\\\n' "$PIDS_LIMIT" ${shellQuote(extraFlagsSnippet)}`,
       "  cat <<'DEVCON_GATE_CGROUP_FN_TAIL'",
-      ...(envHelperB64 ? ['    -v "$ENV_HELPER:/usr/local/bin/devcon-env:ro" \\'] : []),
-      ...(coordHelperB64 ? ['    -v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro" \\'] : []),
-      '    -v "$COORD_DIR:/run/devcon/coord" \\',
-      '    -v "$ENV_DIR:/opt/devcon/env" \\',
-      '    -v "$WORK:/workspace" \\',
+      ...(envHelperB64 ? ['    --mount "type=bind,source=$ENV_HELPER,target=/usr/local/bin/devcon-env,readonly" \\'] : []),
+      ...(coordHelperB64 ? ['    --mount "type=bind,source=$COORD_HELPER,target=/usr/local/bin/devcon-coord,readonly" \\'] : []),
+      '    --mount "type=bind,source=$COORD_DIR,target=/run/devcon/coord" \\',
+      '    --mount "type=bind,source=$ENV_DIR,target=/opt/devcon/env" \\',
+      '    --mount "type=bind,source=$WORK,target=/workspace" \\',
       '    -w /workspace \\',
       '    "$IMAGE" "$(id -u)" "$(id -g)" "$cmd" >/dev/null',
       '}',
@@ -1338,17 +1359,17 @@ function buildRemoteSandboxSetupScript(
       "  cat <<'DEVCON_GATE_CGROUP_RUN_MID'",
       '  -u 0:0 \\',
       `  -e DEVCON_CGROUP_DIR=${REMOTE_CGROUP_DELEGATED_DIR} \\`,
-      '  -v "$BOOTSTRAP:/tmp/devcon-cgroup-bootstrap.sh:ro" \\',
+      '  --mount "type=bind,source=$BOOTSTRAP,target=/tmp/devcon-cgroup-bootstrap.sh,readonly" \\',
       '  --entrypoint /tmp/devcon-cgroup-bootstrap.sh \\',
       ...envFlagsLines.map((line) => line.replace(/^    /, '  ')),
       'DEVCON_GATE_CGROUP_RUN_MID',
       `  printf '  --pids-limit=%s%s \\\\\\n' "$PIDS_LIMIT" ${shellQuote(extraFlagsSnippet.replace(/\n    /g, '\n  '))}`,
       "  cat <<'DEVCON_GATE_CGROUP_TAIL'",
-      ...(envHelperB64 ? ['  -v "$ENV_HELPER:/usr/local/bin/devcon-env:ro" \\'] : []),
-      ...(coordHelperB64 ? ['  -v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro" \\'] : []),
-      '  -v "$COORD_DIR:/run/devcon/coord" \\',
-      '  -v "$ENV_DIR:/opt/devcon/env" \\',
-      '  -v "$WORK:/workspace" \\',
+      ...(envHelperB64 ? ['  --mount "type=bind,source=$ENV_HELPER,target=/usr/local/bin/devcon-env,readonly" \\'] : []),
+      ...(coordHelperB64 ? ['  --mount "type=bind,source=$COORD_HELPER,target=/usr/local/bin/devcon-coord,readonly" \\'] : []),
+      '  --mount "type=bind,source=$COORD_DIR,target=/run/devcon/coord" \\',
+      '  --mount "type=bind,source=$ENV_DIR,target=/opt/devcon/env" \\',
+      '  --mount "type=bind,source=$WORK,target=/workspace" \\',
       '  -w /workspace \\',
       '  "$IMAGE" "$(id -u)" "$(id -g)" "$SSH_ORIGINAL_COMMAND"',
       'DEVCON_GATE_CGROUP_TAIL',
@@ -1357,6 +1378,7 @@ function buildRemoteSandboxSetupScript(
     setupLines.push(
       "  cat <<'DEVCON_GATE_FN_HEAD'",
       'mkdir -p "$WORK" "$ENV_DIR" "$COORD_DIR/sessions" "$COORD_DIR/status" "$COORD_DIR/board" "$COORD_DIR/locks"',
+      ...ensureWritableMountLines,
       '',
       'if [ -z "${SSH_ORIGINAL_COMMAND:-}" ]; then',
       '  echo "Interactive shells are disabled; pass a command." >&2',
@@ -1377,11 +1399,11 @@ function buildRemoteSandboxSetupScript(
       `  printf '    --pids-limit=%s%s \\\\\\n' "$PIDS_LIMIT" ${shellQuote(extraFlagsSnippet)}`,
       "  cat <<'DEVCON_GATE_MID'",
       ...envFlagsLines,
-      ...(envHelperB64 ? ['    -v "$ENV_HELPER:/usr/local/bin/devcon-env:ro" \\'] : []),
-      ...(coordHelperB64 ? ['    -v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro" \\'] : []),
-      '    -v "$COORD_DIR:/run/devcon/coord" \\',
-      '    -v "$ENV_DIR:/opt/devcon/env" \\',
-      '    -v "$WORK:/workspace" \\',
+      ...(envHelperB64 ? ['    --mount "type=bind,source=$ENV_HELPER,target=/usr/local/bin/devcon-env,readonly" \\'] : []),
+      ...(coordHelperB64 ? ['    --mount "type=bind,source=$COORD_HELPER,target=/usr/local/bin/devcon-coord,readonly" \\'] : []),
+      '    --mount "type=bind,source=$COORD_DIR,target=/run/devcon/coord" \\',
+      '    --mount "type=bind,source=$ENV_DIR,target=/opt/devcon/env" \\',
+      '    --mount "type=bind,source=$WORK,target=/workspace" \\',
       '    -w /workspace \\',
       '    "$IMAGE" /bin/bash -lc -- "$cmd" >/dev/null',
       '}',
@@ -1401,11 +1423,11 @@ function buildRemoteSandboxSetupScript(
       `  printf '    --pids-limit=%s%s \\\\\\n' "$PIDS_LIMIT" ${shellQuote(extraFlagsSnippet)}`,
       "  cat <<'DEVCON_GATE_TAIL'",
       ...envFlagsLines,
-      ...(envHelperB64 ? ['    -v "$ENV_HELPER:/usr/local/bin/devcon-env:ro" \\'] : []),
-      ...(coordHelperB64 ? ['    -v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro" \\'] : []),
-      '    -v "$COORD_DIR:/run/devcon/coord" \\',
-      '    -v "$ENV_DIR:/opt/devcon/env" \\',
-      '    -v "$WORK:/workspace" \\',
+      ...(envHelperB64 ? ['    --mount "type=bind,source=$ENV_HELPER,target=/usr/local/bin/devcon-env,readonly" \\'] : []),
+      ...(coordHelperB64 ? ['    --mount "type=bind,source=$COORD_HELPER,target=/usr/local/bin/devcon-coord,readonly" \\'] : []),
+      '    --mount "type=bind,source=$COORD_DIR,target=/run/devcon/coord" \\',
+      '    --mount "type=bind,source=$ENV_DIR,target=/opt/devcon/env" \\',
+      '    --mount "type=bind,source=$WORK,target=/workspace" \\',
       '    -w /workspace \\',
       '    "$IMAGE" sleep infinity >/dev/null',
       'fi',

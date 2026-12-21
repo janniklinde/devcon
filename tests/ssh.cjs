@@ -431,6 +431,7 @@ process.exit(2);
         [['ssh', 'add', 'bad', '--host', 'su02.internal', '--no-keyscan', '--image', 'bad image'], /Invalid --image/],
         [['ssh', 'add', 'bad', '--host', 'su02.internal', '--no-keyscan', '--dir', 'relative/path'], /Invalid --dir/],
         [['ssh', 'add', 'bad', '--host', 'su02.internal', '--no-keyscan', '--mount', '/a:/'], /Invalid --mount/],
+        [['ssh', 'add', 'bad', '--host', 'su02.internal', '--no-keyscan', '--mount', '/a,b:/c'], /Invalid --mount/],
       ]) {
         const res = devcon(args, adminEnv);
         assert.notEqual(res.status, 0);
@@ -472,11 +473,12 @@ process.exit(2);
       assert.ok(gateText1.includes('--cpus=4'));
       assert.ok(gateText1.includes('--shm-size=8g'));
       assert.ok(gateText1.includes('--gpus all'));
-      assert.ok(gateText1.includes('-v /data:/data:ro'));
-      assert.ok(gateText1.includes('-v "$ENV_DIR:/opt/devcon/env"'));
-      assert.ok(gateText1.includes('-v "$ENV_HELPER:/usr/local/bin/devcon-env:ro"'));
-      assert.ok(gateText1.includes('-v "$COORD_DIR:/run/devcon/coord"'));
-      assert.ok(gateText1.includes('-v "$COORD_HELPER:/usr/local/bin/devcon-coord:ro"'));
+      assert.ok(gateText1.includes("--mount 'type=bind,source=/data,target=/data,readonly'"));
+      assert.ok(!gateText1.includes('mkdir -p /data'), 'read-only mounts must not be auto-created');
+      assert.ok(gateText1.includes('--mount "type=bind,source=$ENV_DIR,target=/opt/devcon/env"'));
+      assert.ok(gateText1.includes('--mount "type=bind,source=$ENV_HELPER,target=/usr/local/bin/devcon-env,readonly"'));
+      assert.ok(gateText1.includes('--mount "type=bind,source=$COORD_DIR,target=/run/devcon/coord"'));
+      assert.ok(gateText1.includes('--mount "type=bind,source=$COORD_HELPER,target=/usr/local/bin/devcon-coord,readonly"'));
       assert.ok(gateText1.includes('DEVCON_COORD_REMOTE=1'));
       assert.ok(gateText1.includes('--pids-limit=512'));
 
@@ -520,19 +522,22 @@ process.exit(2);
       assert.equal(akLines2.length, 2, 're-running configure must not duplicate authorized_keys lines');
 
       // 9d. Enable --cgroup + --work + shorthand --mount with AppArmor blocking no-new-privileges (like dams-su2):
-      // installs cgroup bootstrap, falls back cleanly without --security-opt=no-new-privileges, and switches gate to disposable docker run --rm -i.
+      // installs cgroup bootstrap, pre-creates writable mount sources (e.g. tmpfs /dev/shm paths), and uses --mount type=bind.
       fs.rmSync(allowNnpFlag, { force: true });
       const customRemoteWork = path.join(root, 'nvme-work');
+      const customWritableMount = path.join(root, 'fake-shm', 'devcon-agent');
+      assert.ok(!fs.existsSync(customWritableMount));
       const cgroupSb = devcon([
         'ssh', 'configure', 'sbox',
         '--image', 'devcon:latest',
         '--cgroup',
         '--work', customRemoteWork,
         '--mount', '/mnt/nvme/datasets:ro',
-        '--mount', '/mnt/nvme/scratch',
+        '--mount', `${customWritableMount}:/mnt/ramdisk:rw`,
         '--skip-test',
       ], adminEnv);
       assert.equal(cgroupSb.status, 0, cgroupSb.stderr + cgroupSb.stdout);
+      assert.ok(fs.existsSync(customWritableMount), 'configure should pre-create missing :rw mount source as non-root user');
       assert.match(cgroupSb.stdout, /Building devcon:latest on .* from Devcon's bundled Dockerfile/);
       assert.match(cgroupSb.stdout, /blocks --security-opt=no-new-privileges on cgroup bootstrap/);
       assert.match(fs.readFileSync(remoteDockerLog, 'utf8'), /\["build","-t","devcon:latest",/);
@@ -544,8 +549,8 @@ process.exit(2);
       const gateTextCg = fs.readFileSync(gatePath, 'utf8');
       assert.ok(!gateTextCg.includes('--security-opt=no-new-privileges:true'), 'cgroup gate should omit blocked no-new-privileges flag');
       assert.ok(gateTextCg.includes(`WORK='${customRemoteWork}'`), 'custom --sandbox-work path should be used for /workspace');
-      assert.ok(gateTextCg.includes('-v /mnt/nvme/datasets:/mnt/nvme/datasets:ro'), 'shorthand :ro mount should map to same container path');
-      assert.ok(gateTextCg.includes('-v /mnt/nvme/scratch:/mnt/nvme/scratch'), 'shorthand mount should map to same container path');
+      assert.ok(gateTextCg.includes("--mount 'type=bind,source=/mnt/nvme/datasets,target=/mnt/nvme/datasets,readonly'"), 'shorthand :ro mount should map to --mount readonly');
+      assert.ok(gateTextCg.includes(`--mount 'type=bind,source=${customWritableMount},target=/mnt/ramdisk'`), 'writable mount should use --mount type=bind');
       assert.ok(gateTextCg.includes('exec docker run --rm -i'));
       assert.ok(gateTextCg.includes('--cgroupns=private'));
       assert.ok(gateTextCg.includes('--cap-add=SYS_ADMIN'));
@@ -557,7 +562,8 @@ process.exit(2);
       assert.ok(bootstrapText.includes("echo '+memory +io +pids +cpu' > \"$root/cgroup.subtree_control\""));
       assert.ok(bootstrapText.includes('setpriv --reuid="$UID_NUM" --regid="$GID_NUM" --clear-groups --bounding-set=-all'));
 
-      // Verify @bg start/status/logs/stop and invalid job name rejection on the cgroup gate script.
+      // Verify @bg start/status/logs/stop, reboot-resilient writable mount recreation, and invalid job name rejection.
+      fs.rmSync(customWritableMount, { recursive: true, force: true });
       const runGate = (cmd) => spawnSync(gatePath, [], {
         env: {
           ...process.env,
@@ -569,6 +575,7 @@ process.exit(2);
       });
       const bgStart = runGate('@bg start sweep1 echo hello && ls');
       assert.equal(bgStart.status, 0, bgStart.stderr + bgStart.stdout);
+      assert.ok(fs.existsSync(customWritableMount), 'gate must recreate missing :rw mount source (e.g. tmpfs /dev/shm after reboot) as user');
       assert.match(bgStart.stdout, /Started detached job sweep1/);
       const dockerLogAfterBg = fs.readFileSync(remoteDockerLog, 'utf8');
       assert.match(dockerLogAfterBg, /"run","-d","--name","devcon-job-sbox-lindemann-sweep1","--cgroupns=private"/);
