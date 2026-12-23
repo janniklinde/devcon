@@ -369,6 +369,7 @@ function buildCoordAgentInstructions(session: CoordSession): string {
     '- Whenever you give the user a non-trivial or multi-line shell command to run (on the host or a remote), ALWAYS publish a clean, verbatim copy with `devcon-ui cmd --title "<short title>" --target <host|alias> <<\'EOF\' ... EOF`. This writes a tiny local file so the user can one-click copy it without terminal whitespace even if they open `devcon dashboard` later.',
     '- For visual cards (`devcon-ui markdown`, `devcon-ui plot <image>`, `devcon-ui html`), first check `devcon-ui status` (exit 0 = running, 1 = stopped). Only publish visual cards when the dashboard is running; do not generate extra visual cards when it is stopped.',
     '- Use `--id <slug>` when updating an ongoing progress/status card in place instead of appending duplicates, and remove temporary or superseded visual cards with `devcon-ui delete <id>` once they are no longer needed so the scratchpad stays tidy.',
+    '- When publishing plots or experiment visuals, attach structured agent-only provenance via `--meta \'{"commit":"...","log":"..."}\'` (or `--meta-file <path>`). It stays hidden from the human UI, is archived with every immutable snapshot, and can be queried later with `devcon-ui history` / `devcon-ui show <id>` if the user asks follow-up questions.',
     '- `devcon-ui` automatically picks up your conversation/session title when available; if not (and no `--label` was set), set a short human-readable name with `devcon-ui set-name "<short task name>"` (the user can also rename sessions in the dashboard).',
   ].join('\n');
 }
@@ -3105,28 +3106,55 @@ async function handleWebhubCommand(
   });
 }
 
+function resolveDashboardHistoryDir(group: string, overrideDir?: string): string {
+  if (overrideDir && overrideDir.trim()) {
+    return resolveUserPath(overrideDir.trim(), os.homedir());
+  }
+  const envDir = process.env.DEVCON_DASHBOARD_HISTORY_DIR?.trim();
+  if (envDir) {
+    return resolveUserPath(envDir, os.homedir());
+  }
+  return path.join(os.homedir(), '.local', 'share', 'devcon', 'dashboard-history', group);
+}
+
 async function handleDashboardCommand(args: string[], defaultGroup: string, dryRun: boolean): Promise<void> {
   let host = process.env.DEVCON_DASHBOARD_HOST?.trim() || DEFAULT_DASHBOARD_HOST;
   let port = parsePositiveIntEnv(process.env.DEVCON_DASHBOARD_PORT, DEFAULT_DASHBOARD_PORT);
   let group = defaultGroup;
+  let historyDays = process.env.DEVCON_DASHBOARD_HISTORY_DAYS?.trim() || '30';
+  let historyMaxMb = process.env.DEVCON_DASHBOARD_HISTORY_MAX_MB?.trim() || '1024';
+  let historyDir = process.env.DEVCON_DASHBOARD_HISTORY_DIR?.trim() || '';
+
+  const parseNonNegativeFlag = (flag: string, raw: string | undefined): string => {
+    if (raw === undefined || !/^\d+$/.test(raw.trim())) {
+      throw new Error(`${flag} requires a non-negative integer (0 disables the limit).`);
+    }
+    return String(Number.parseInt(raw.trim(), 10));
+  };
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i];
     if (arg === '--help' || arg === '-h') {
       console.log([
-        'Usage: devcon dashboard [--host 127.0.0.1] [--port 7695] [--group default]',
+        'Usage: devcon dashboard [--host 127.0.0.1] [--port 7695] [--group default] [--history-days 30] [--history-max-mb 1024]',
         '',
         'Starts the local Devcon dashboard for live resource monitoring, remote SSH sandbox status,',
-        'and the agent scratchpad (one-click copyable commands, Markdown tables, plots, sandboxed HTML).',
+        'the agent scratchpad, and persistent scratchpad history (plots, Markdown, HTML, commands).',
         '',
         'Options:',
-        `  --host HOST    Bind address (default: ${DEFAULT_DASHBOARD_HOST}, localhost-only)`,
-        `  --port PORT    Listen port (default: ${DEFAULT_DASHBOARD_PORT})`,
-        `  --group GROUP  Coordination group to inspect (default: ${COORD_DEFAULT_GROUP})`,
+        `  --host HOST            Bind address (default: ${DEFAULT_DASHBOARD_HOST}, localhost-only)`,
+        `  --port PORT            Listen port (default: ${DEFAULT_DASHBOARD_PORT})`,
+        `  --group GROUP          Coordination group to inspect (default: ${COORD_DEFAULT_GROUP})`,
+        '  --history-days N       Keep unsaved history for N days (default: 30; 0 = unlimited)',
+        '  --history-max-mb N     Max unsaved history storage in MiB, excluding saved items (default: 1024 / 1 GiB; 0 = unlimited)',
+        '  --history-dir PATH     Override persistent history directory',
         '',
         'Env:',
         `  DEVCON_DASHBOARD_HOST=${DEFAULT_DASHBOARD_HOST}`,
         `  DEVCON_DASHBOARD_PORT=${DEFAULT_DASHBOARD_PORT}`,
+        '  DEVCON_DASHBOARD_HISTORY_DAYS=30',
+        '  DEVCON_DASHBOARD_HISTORY_MAX_MB=1024',
+        '  DEVCON_DASHBOARD_HISTORY_DIR=~/.local/share/devcon/dashboard-history/<group>',
       ].join('\n'));
       return;
     }
@@ -3154,6 +3182,24 @@ async function handleDashboardCommand(args: string[], defaultGroup: string, dryR
       group = val;
       continue;
     }
+    if (arg === '--history-days' || arg.startsWith('--history-days=')) {
+      const val = arg === '--history-days' ? args[++i] : arg.slice('--history-days='.length);
+      historyDays = parseNonNegativeFlag('--history-days', val);
+      continue;
+    }
+    if (arg === '--history-max-mb' || arg.startsWith('--history-max-mb=')) {
+      const val = arg === '--history-max-mb' ? args[++i] : arg.slice('--history-max-mb='.length);
+      historyMaxMb = parseNonNegativeFlag('--history-max-mb', val);
+      continue;
+    }
+    if (arg === '--history-dir' || arg.startsWith('--history-dir=')) {
+      const val = arg === '--history-dir' ? args[++i] : arg.slice('--history-dir='.length);
+      if (!val || !val.trim()) {
+        throw new Error('--history-dir requires a directory path.');
+      }
+      historyDir = resolveUserPath(val.trim(), os.homedir());
+      continue;
+    }
     throw new Error(`Unknown dashboard argument "${arg}". Use "devcon dashboard --help" for usage.`);
   }
 
@@ -3163,6 +3209,7 @@ async function handleDashboardCommand(args: string[], defaultGroup: string, dryR
     throw new Error(`Dashboard server script not found at ${dashboardServerScript}. Reinstall Devcon.`);
   }
   const groupDir = dryRun ? resolveCoordGroupDir(group) : ensureCoordGroupStorage(group);
+  const resolvedHistoryDir = historyDir || path.join(os.homedir(), '.local', 'share', 'devcon', 'dashboard-history', group);
 
   if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
     console.warn(`Warning: binding dashboard to ${host} exposes it without authentication on that interface.`);
@@ -3171,6 +3218,7 @@ async function handleDashboardCommand(args: string[], defaultGroup: string, dryR
   if (dryRun) {
     console.log(`[dry-run] Would start Devcon dashboard at http://${formatHostForUrl(host)}:${port}`);
     console.log(`[dry-run] Coordination group: ${group} (${groupDir})`);
+    console.log(`[dry-run] History archive: ${resolvedHistoryDir} (retention: ${historyDays === '0' ? 'unlimited' : `${historyDays}d`}, max: ${historyMaxMb === '0' ? 'unlimited' : `${historyMaxMb} MiB`})`);
     return;
   }
 
@@ -3180,6 +3228,9 @@ async function handleDashboardCommand(args: string[], defaultGroup: string, dryR
     DEVCON_DASHBOARD_PORT: String(port),
     DEVCON_DASHBOARD_GROUP: group,
     DEVCON_COORD_DIR: groupDir,
+    DEVCON_DASHBOARD_HISTORY_DAYS: historyDays,
+    DEVCON_DASHBOARD_HISTORY_MAX_MB: historyMaxMb,
+    DEVCON_DASHBOARD_HISTORY_DIR: resolvedHistoryDir,
   };
 
   await new Promise<void>((resolve, reject) => {
@@ -4049,6 +4100,11 @@ function buildDockerArgs(options: {
     dockerArgs.push('--label', `devcon.group=${group}`);
     dockerArgs.push('--mount', `type=bind,source=${path.join(groupDir, 'sessions')},target=${COORD_CONTAINER_DIR}/sessions,readonly`);
     dockerArgs.push('--mount', `type=bind,source=${path.join(groupDir, 'dashboard')},target=${COORD_CONTAINER_DIR}/dashboard,readonly`);
+    const historyHostDir = resolveDashboardHistoryDir(group);
+    if (!options.dryRun) {
+      mkdirSync(path.join(historyHostDir, 'entries'), { recursive: true, mode: 0o700 });
+    }
+    dockerArgs.push('--mount', `type=bind,source=${historyHostDir},target=${COORD_CONTAINER_DIR}/history,readonly`);
     for (const writableSubdir of ['status', 'board', 'locks', 'ui']) {
       dockerArgs.push('--mount', `type=bind,source=${path.join(groupDir, writableSubdir)},target=${COORD_CONTAINER_DIR}/${writableSubdir}`);
     }

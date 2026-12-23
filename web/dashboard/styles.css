@@ -318,6 +318,36 @@ body {
   border-color: var(--green);
 }
 
+.btn-save {
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.btn-save:hover:not(:disabled) {
+  color: var(--amber);
+  border-color: rgba(210, 153, 34, 0.45);
+  background: var(--amber-soft);
+}
+
+.btn-save.saved {
+  background: var(--amber-soft);
+  border-color: rgba(210, 153, 34, 0.5);
+  color: #e3b341;
+  font-weight: 600;
+}
+
+.btn-download {
+  text-decoration: none;
+  background: transparent;
+  color: var(--accent);
+  border-color: rgba(88, 166, 255, 0.3);
+}
+
+.btn-download:hover {
+  background: var(--accent-soft);
+  border-color: rgba(88, 166, 255, 0.55);
+}
+
 .btn-ghost {
   background: transparent;
 }
@@ -452,6 +482,184 @@ body {
 
 .card-cmd {
   border-left: 3px solid var(--green);
+}
+
+.card-saved {
+  border-color: rgba(210, 153, 34, 0.45);
+}
+
+.card-past-snapshot {
+  border-color: rgba(88, 166, 255, 0.45);
+}
+
+.snapshot-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-code);
+  padding: 1px 2px;
+}
+
+.snapshot-nav.snapshot-past {
+  border-color: rgba(88, 166, 255, 0.5);
+  background: var(--accent-soft);
+}
+
+.btn-snap {
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  font-size: 11px;
+  line-height: 1.2;
+}
+
+.snapshot-pos {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  padding: 0 5px;
+  white-space: nowrap;
+}
+
+.snapshot-nav.snapshot-past .snapshot-pos {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.snapshot-latest-btn {
+  padding: 2px 6px;
+  border: 0;
+  border-left: 1px solid rgba(88, 166, 255, 0.3);
+  border-radius: 0 5px 5px 0;
+  font-size: 10.5px;
+  color: var(--accent);
+}
+
+/* History Panel */
+.history-stats-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 18px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 12px;
+}
+
+.history-stats-metrics {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.history-usage-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 180px;
+}
+
+.history-usage-track {
+  width: 120px;
+  height: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.history-filter-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 6px 12px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.history-filter-btn:hover {
+  color: var(--text);
+}
+
+.history-filter-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.history-list {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.history-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.history-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.history-group-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.history-subgroup {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-left: 12px;
+  border-left: 2px solid var(--border);
+}
+
+.history-subgroup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.history-subgroup-title {
+  font-weight: 600;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.html-lazy-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  background: var(--bg-code);
+  border: 1px dashed var(--border-strong);
+  border-radius: 7px;
 }
 
 .card-header {

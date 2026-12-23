@@ -9,12 +9,24 @@ const state = {
   refreshingRemotes: new Set(),
   collapsedCards: new Set(),
   lastCardsSignature: '',
+  history: null,
+  historyFilter: 'all',
+  historyGroupMode: 'date-agent',
+  historyAgent: '',
+  historySearch: '',
+  collapsedHistory: new Set(),
+  loadedHistoryHtml: new Map(),
+  snapshotCache: new Map(),
+  selectedCardSnapshot: new Map(),
+  selectedHistorySnapshot: new Map(),
+  lastHistorySignature: '',
 };
 
 const els = {
   groupBadge: document.getElementById('groupBadge'),
   liveIndicator: document.getElementById('liveIndicator'),
   tabScratchCount: document.getElementById('tabScratchCount'),
+  tabHistoryCount: document.getElementById('tabHistoryCount'),
   tabSessionCount: document.getElementById('tabSessionCount'),
   refreshAllBtn: document.getElementById('refreshAllBtn'),
   sumHost: document.getElementById('sumHost'),
@@ -28,6 +40,12 @@ const els = {
   searchInput: document.getElementById('searchInput'),
   clearCardsBtn: document.getElementById('clearCardsBtn'),
   cardsList: document.getElementById('cardsList'),
+  historyStatsBar: document.getElementById('historyStatsBar'),
+  historyGroupMode: document.getElementById('historyGroupMode'),
+  historyAgentFilter: document.getElementById('historyAgentFilter'),
+  historySearchInput: document.getElementById('historySearchInput'),
+  clearHistoryBtn: document.getElementById('clearHistoryBtn'),
+  historyList: document.getElementById('historyList'),
   hostUptime: document.getElementById('hostUptime'),
   hostDetails: document.getElementById('hostDetails'),
   locksCount: document.getElementById('locksCount'),
@@ -333,6 +351,9 @@ function renderSummaryStrip(data) {
   els.sumLocks.textContent = String((data.locks || []).length);
   els.tabSessionCount.textContent = String(activeCount);
   els.tabScratchCount.textContent = String((data.cards || []).length);
+  if (els.tabHistoryCount && data.historySummary) {
+    els.tabHistoryCount.textContent = String(data.historySummary.totalEntries || 0);
+  }
 }
 
 async function promptRenameSession(sessionId, currentName) {
@@ -348,7 +369,9 @@ async function promptRenameSession(sessionId, currentName) {
   });
   if (res.ok) {
     state.lastCardsSignature = '';
+    state.lastHistorySignature = '';
     await loadState();
+    if (state.activeTab === 'history') await loadHistory(true);
   }
 }
 
@@ -372,18 +395,78 @@ function updateSessionFilterOptions(cards) {
   }
 }
 
+async function fetchSnapshotEntry(entryId, force = false) {
+  if (!entryId) return null;
+  if (!force && state.snapshotCache.has(entryId)) {
+    return state.snapshotCache.get(entryId);
+  }
+  try {
+    const res = await fetch(`/api/history/${encodeURIComponent(entryId)}`, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const payload = await res.json();
+    if (payload && payload.entry) {
+      state.snapshotCache.set(entryId, payload.entry);
+      if (payload.entry.type === 'html' && typeof payload.entry.content === 'string') {
+        state.loadedHistoryHtml.set(entryId, payload.entry.content);
+      }
+      return payload.entry;
+    }
+  } catch {
+    // ignore transient network errors
+  }
+  return null;
+}
+
+function buildSnapshotNavHtml(snapshots, currentIndex, isViewingPast) {
+  if (!Array.isArray(snapshots) || snapshots.length <= 1) return '';
+  const total = snapshots.length;
+  const cur = snapshots[currentIndex] || snapshots[total - 1];
+  const hasPrev = currentIndex > 0;
+  const hasNext = currentIndex < total - 1;
+  const star = cur && cur.saved ? ' ★' : '';
+  const posLabel = `${currentIndex + 1}/${total}${star}`;
+  const tip = cur
+    ? `Snapshot ${currentIndex + 1} of ${total} (v${cur.revision || currentIndex + 1}) · ${formatDateTimeShort(cur.timestamp)}${cur.saved ? ' · Saved' : ''}`
+    : `Snapshot ${currentIndex + 1} of ${total}`;
+  return `<div class="snapshot-nav${isViewingPast ? ' snapshot-past' : ''}" title="${escapeHtml(tip)}">
+    <button type="button" class="btn btn-ghost btn-snap" data-action="snap-prev" title="Older snapshot" ${hasPrev ? '' : 'disabled'}>◀</button>
+    <span class="snapshot-pos">${escapeHtml(posLabel)}</span>
+    <button type="button" class="btn btn-ghost btn-snap" data-action="snap-next" title="Newer snapshot" ${hasNext ? '' : 'disabled'}>▶</button>
+    ${isViewingPast ? '<button type="button" class="btn btn-ghost snapshot-latest-btn" data-action="snap-latest" title="Jump back to latest">Latest</button>' : ''}
+  </div>`;
+}
+
 function computeCardsSignature(filtered) {
   return JSON.stringify([
     state.filterType,
     state.filterSession,
     state.search.trim().toLowerCase(),
-    filtered.map((c) => [
-      c.id,
-      c.updatedAt || c.createdAt || '',
-      c.displayName || '',
-      state.collapsedCards.has(c.id) ? 1 : 0,
-    ]),
+    filtered.map((c) => {
+      const selId = state.selectedCardSnapshot.get(c.id) || '';
+      const snaps = Array.isArray(c.snapshots) ? c.snapshots : [];
+      const cached = selId && state.snapshotCache.has(selId) ? 1 : 0;
+      return [
+        c.id,
+        c.updatedAt || c.createdAt || '',
+        c.displayName || '',
+        c.saved ? 1 : 0,
+        snaps.map((s) => `${s.entryId}:${s.saved ? 1 : 0}`).join(','),
+        selId,
+        cached,
+        state.collapsedCards.has(c.id) ? 1 : 0,
+      ];
+    }),
   ]);
+}
+
+function downloadLabelForItem(item) {
+  if (item.type === 'plot') {
+    const ext = String(item.asset || item.originalName || '').split('.').pop();
+    return ext && ext.length <= 5 ? `Download ${ext.toUpperCase()}` : 'Download plot';
+  }
+  if (item.type === 'html') return 'Download HTML';
+  if (item.type === 'markdown') return 'Download MD';
+  return 'Download';
 }
 
 function renderCards(data, forceRender = false) {
@@ -406,6 +489,7 @@ function renderCards(data, forceRender = false) {
   if (!forceRender && sig === state.lastCardsSignature) {
     // Update relative timestamps in place without flickering iframes or text selection.
     for (const card of filtered) {
+      if (state.selectedCardSnapshot.has(card.id)) continue;
       const timeEl = els.cardsList.querySelector(`[data-card-id="${CSS.escape(card.id)}"] [data-role="card-time"]`);
       if (timeEl) {
         const ts = card.updatedAt || card.createdAt;
@@ -431,119 +515,198 @@ function renderCards(data, forceRender = false) {
   els.cardsList.innerHTML = '';
   for (const card of filtered) {
     const collapsed = state.collapsedCards.has(card.id);
+    const snapshots = Array.isArray(card.snapshots) ? card.snapshots : [];
+    const selectedSnapId = state.selectedCardSnapshot.get(card.id) || null;
+    let activeSnapIdx = snapshots.length > 0 ? snapshots.length - 1 : 0;
+    if (selectedSnapId && snapshots.length > 0) {
+      const foundIdx = snapshots.findIndex((s) => s.entryId === selectedSnapId);
+      if (foundIdx >= 0) {
+        activeSnapIdx = foundIdx;
+      } else {
+        state.selectedCardSnapshot.delete(card.id);
+      }
+    }
+    const isViewingPast = snapshots.length > 1 && activeSnapIdx < snapshots.length - 1;
+    const activeSnapSummary = snapshots[activeSnapIdx] || null;
+    const activeEntryId = (activeSnapSummary && activeSnapSummary.entryId) || card.historyEntryId || null;
+    const cachedPastSnap = isViewingPast && activeEntryId ? state.snapshotCache.get(activeEntryId) : null;
+    const viewItem = (isViewingPast && cachedPastSnap) ? cachedPastSnap : card;
+    const activeSaved = activeSnapSummary ? Boolean(activeSnapSummary.saved) : Boolean(card.saved);
+
     const el = document.createElement('article');
-    el.className = `card card-${card.type}${collapsed ? ' card-collapsed' : ''}`;
+    el.className = `card card-${viewItem.type}${activeSaved ? ' card-saved' : ''}${isViewingPast ? ' card-past-snapshot' : ''}${collapsed ? ' card-collapsed' : ''}`;
     el.dataset.cardId = card.id;
 
-    const typePill = card.type === 'cmd'
+    const typePill = viewItem.type === 'cmd'
       ? '<span class="pill pill-cmd">CMD</span>'
-      : `<span class="pill pill-visual">${escapeHtml(card.type.toUpperCase())}</span>`;
-    const targetPill = card.target
-      ? `<span class="pill pill-target">${escapeHtml(card.target)}</span>`
+      : `<span class="pill pill-visual">${escapeHtml(viewItem.type.toUpperCase())}</span>`;
+    const targetPill = viewItem.target
+      ? `<span class="pill pill-target">${escapeHtml(viewItem.target)}</span>`
+      : '';
+    const pastPill = isViewingPast
+      ? `<span class="pill pill-target" title="Viewing an immutable past snapshot">snapshot v${escapeHtml(String((activeSnapSummary && activeSnapSummary.revision) || (activeSnapIdx + 1)))}</span>`
       : '';
     const displayName = card.displayName || card.sessionName || card.label || card.sessionId;
     const sessionTooltip = `Session ${card.sessionId || 'unknown'}${card.workspace ? ` · ${card.workspace}` : ''}${card.tool ? ` · ${card.tool}` : ''} (click to rename)`;
     const sessionPill = displayName
       ? `<button type="button" class="pill pill-muted pill-clickable" data-action="rename-session" title="${escapeHtml(sessionTooltip)}">${escapeHtml(displayName)} <span class="rename-glyph">✎</span></button>`
       : '';
-    const titleHtml = card.title ? `<span class="card-title">${escapeHtml(card.title)}</span>` : '';
+    const titleHtml = viewItem.title ? `<span class="card-title">${escapeHtml(viewItem.title)}</span>` : '';
 
     let actionButtons = '';
-    if (card.type === 'cmd') {
+    actionButtons += buildSnapshotNavHtml(snapshots, activeSnapIdx, isViewingPast);
+    if (viewItem.type === 'cmd') {
       actionButtons += `<button class="btn btn-copy" data-action="copy-cmd">Copy command</button>`;
-    } else if (card.type === 'markdown') {
+    } else if (viewItem.type === 'markdown') {
       actionButtons += `<button class="btn btn-ghost" data-action="copy-raw">Copy MD</button>`;
-    } else if (card.type === 'html' && !collapsed) {
+    } else if (viewItem.type === 'html' && !collapsed) {
       actionButtons += `<button class="btn btn-ghost" data-action="toggle-height">Resize</button>`;
     }
-    const ts = card.updatedAt || card.createdAt;
-    const ageLabel = card.updatedAt ? `updated ${formatAge(ts)}` : formatAge(ts);
+    const saveLabel = activeSaved ? '★ Saved' : '☆ Save';
+    const saveTitle = activeSaved
+      ? (isViewingPast
+        ? 'This past snapshot is saved (exempt from auto-pruning) — click to unsave'
+        : 'Saved (updates to this card will also auto-save) — click to unsave')
+      : (isViewingPast
+        ? 'Save this specific past snapshot permanently'
+        : 'Save this snapshot (future updates will also auto-save)');
+    actionButtons += `<button class="btn btn-save${activeSaved ? ' saved' : ''}" data-action="toggle-save" title="${escapeHtml(saveTitle)}">${saveLabel}</button>`;
+    const downloadHref = activeEntryId
+      ? `/api/history/${encodeURIComponent(activeEntryId)}/download`
+      : `/api/cards/${encodeURIComponent(card.id)}/download`;
+    actionButtons += `<a class="btn btn-download" href="${downloadHref}" download title="Save file to disk">${escapeHtml(downloadLabelForItem(viewItem))}</a>`;
+    const ts = viewItem.updatedAt || viewItem.createdAt || (activeSnapSummary && activeSnapSummary.timestamp);
+    const ageLabel = isViewingPast
+      ? formatDateTimeShort(ts)
+      : (viewItem.updatedAt ? `updated ${formatAge(ts)}` : formatAge(ts));
     actionButtons += `<span class="muted small" data-role="card-time" title="${escapeHtml(ts || '')}">${escapeHtml(ageLabel)}</span>`;
     actionButtons += `<button class="btn btn-ghost btn-icon" data-action="toggle-collapse" title="${collapsed ? 'Expand card' : 'Collapse card'}">${collapsed ? '▸' : '▾'}</button>`;
-    actionButtons += `<button class="btn btn-danger-ghost btn-icon" data-action="delete" title="Dismiss card">×</button>`;
+    actionButtons += `<button class="btn btn-danger-ghost btn-icon" data-action="delete" title="Dismiss card (preserved in History)">×</button>`;
 
     const header = document.createElement('div');
     header.className = 'card-header';
     header.innerHTML = `
-      <div class="card-title-group">${typePill}${targetPill}${titleHtml}${sessionPill}</div>
+      <div class="card-title-group">${typePill}${targetPill}${pastPill}${titleHtml}${sessionPill}</div>
       <div class="card-actions">${actionButtons}</div>
     `;
     el.appendChild(header);
 
     if (!collapsed) {
-      if (card.note) {
-        const note = document.createElement('div');
-        note.className = 'card-note';
-        note.textContent = card.note;
-        el.appendChild(note);
-      }
+      if (isViewingPast && !cachedPastSnap) {
+        const loading = document.createElement('div');
+        loading.className = 'card-body muted small';
+        loading.textContent = 'Loading snapshot…';
+        el.appendChild(loading);
+        if (activeEntryId) {
+          fetchSnapshotEntry(activeEntryId).then((loaded) => {
+            if (loaded && state.selectedCardSnapshot.get(card.id) === activeEntryId) {
+              state.lastCardsSignature = '';
+              renderCards(state.data || { cards: [] }, true);
+            }
+          });
+        }
+      } else {
+        if (viewItem.note) {
+          const note = document.createElement('div');
+          note.className = 'card-note';
+          note.textContent = viewItem.note;
+          el.appendChild(note);
+        }
 
-      const body = document.createElement('div');
-      body.className = 'card-body';
+        const body = document.createElement('div');
+        body.className = 'card-body';
 
-      if (card.type === 'cmd') {
-        const pre = document.createElement('pre');
-        pre.className = 'cmd-pre';
-        const code = document.createElement('code');
-        code.textContent = card.content || '';
-        pre.appendChild(code);
-        body.appendChild(pre);
-      } else if (card.type === 'markdown') {
-        const mdDiv = document.createElement('div');
-        mdDiv.className = 'md-body';
-        mdDiv.innerHTML = renderMarkdown(card.content || '');
-        body.appendChild(mdDiv);
-      } else if (card.type === 'plot' && card.asset) {
-        const url = `/api/assets/${encodeURIComponent(card.asset)}`;
-        const wrap = document.createElement('div');
-        wrap.className = 'plot-frame';
-        const img = document.createElement('img');
-        img.className = 'plot-img';
-        img.src = url;
-        img.alt = card.title || card.originalName || 'Plot';
-        const meta = document.createElement('div');
-        meta.className = 'small muted';
-        meta.innerHTML = `${escapeHtml(card.originalName || card.asset)} (${escapeHtml(formatBytes(card.bytes))}) · <a href="${url}" target="_blank" rel="noopener noreferrer" style="color: var(--accent)">Open full size</a>`;
-        wrap.appendChild(img);
-        wrap.appendChild(meta);
-        body.appendChild(wrap);
-      } else if (card.type === 'html') {
-        const iframe = document.createElement('iframe');
-        iframe.className = 'html-sandbox';
-        iframe.setAttribute('sandbox', 'allow-scripts');
-        iframe.setAttribute('referrerpolicy', 'no-referrer');
-        iframe.style.height = `${card.height || 420}px`;
-        iframe.srcdoc = buildSandboxedSrcdoc(card.content || '');
-        body.appendChild(iframe);
-      }
+        if (viewItem.type === 'cmd') {
+          const pre = document.createElement('pre');
+          pre.className = 'cmd-pre';
+          const code = document.createElement('code');
+          code.textContent = viewItem.content || '';
+          pre.appendChild(code);
+          body.appendChild(pre);
+        } else if (viewItem.type === 'markdown') {
+          const mdDiv = document.createElement('div');
+          mdDiv.className = 'md-body';
+          mdDiv.innerHTML = renderMarkdown(viewItem.content || '');
+          body.appendChild(mdDiv);
+        } else if (viewItem.type === 'plot' && viewItem.asset) {
+          const url = isViewingPast
+            ? `/api/history/assets/${encodeURIComponent(viewItem.asset)}`
+            : `/api/assets/${encodeURIComponent(viewItem.asset)}`;
+          const wrap = document.createElement('div');
+          wrap.className = 'plot-frame';
+          const img = document.createElement('img');
+          img.className = 'plot-img';
+          img.src = url;
+          img.alt = viewItem.title || viewItem.originalName || 'Plot';
+          const meta = document.createElement('div');
+          meta.className = 'small muted';
+          meta.innerHTML = `${escapeHtml(viewItem.originalName || viewItem.asset)} (${escapeHtml(formatBytes(viewItem.bytes || viewItem.sizeBytes))}) · <a href="${url}" target="_blank" rel="noopener noreferrer" style="color: var(--accent)">Open full size</a>`;
+          wrap.appendChild(img);
+          wrap.appendChild(meta);
+          body.appendChild(wrap);
+        } else if (viewItem.type === 'html') {
+          const iframe = document.createElement('iframe');
+          iframe.className = 'html-sandbox';
+          iframe.setAttribute('sandbox', 'allow-scripts');
+          iframe.setAttribute('referrerpolicy', 'no-referrer');
+          iframe.style.height = `${viewItem.height || 420}px`;
+          iframe.srcdoc = buildSandboxedSrcdoc(viewItem.content || '');
+          body.appendChild(iframe);
+        }
 
-      el.appendChild(body);
+        el.appendChild(body);
 
-      const toggleBtn = header.querySelector('[data-action="toggle-height"]');
-      if (toggleBtn) {
-        const heights = [card.height || 420, 680, 260];
-        let idx = 0;
-        toggleBtn.addEventListener('click', () => {
-          idx = (idx + 1) % heights.length;
-          const frame = body.querySelector('iframe');
-          if (frame) frame.style.height = `${heights[idx]}px`;
+        const toggleBtn = header.querySelector('[data-action="toggle-height"]');
+        if (toggleBtn) {
+          const heights = [viewItem.height || 420, 680, 260];
+          let idx = 0;
+          toggleBtn.addEventListener('click', () => {
+            idx = (idx + 1) % heights.length;
+            const frame = body.querySelector('iframe');
+            if (frame) frame.style.height = `${heights[idx]}px`;
+          });
+        }
+        body.querySelectorAll('.md-code-copy').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            copyText(decodeURIComponent(btn.dataset.copy || ''), btn);
+          });
         });
       }
-      body.querySelectorAll('.md-code-copy').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          copyText(decodeURIComponent(btn.dataset.copy || ''), btn);
-        });
-      });
     }
 
     // Wire header actions
+    const selectCardSnap = async (targetIdx) => {
+      if (targetIdx < 0 || targetIdx >= snapshots.length) return;
+      if (targetIdx === snapshots.length - 1) {
+        state.selectedCardSnapshot.delete(card.id);
+        state.lastCardsSignature = '';
+        renderCards(state.data || { cards: [] }, true);
+        return;
+      }
+      const targetId = snapshots[targetIdx].entryId;
+      state.selectedCardSnapshot.set(card.id, targetId);
+      if (!state.snapshotCache.has(targetId)) {
+        state.lastCardsSignature = '';
+        renderCards(state.data || { cards: [] }, true);
+        await fetchSnapshotEntry(targetId);
+      }
+      state.lastCardsSignature = '';
+      renderCards(state.data || { cards: [] }, true);
+    };
+    const prevBtn = header.querySelector('[data-action="snap-prev"]');
+    if (prevBtn) prevBtn.addEventListener('click', () => selectCardSnap(activeSnapIdx - 1));
+    const nextBtn = header.querySelector('[data-action="snap-next"]');
+    if (nextBtn) nextBtn.addEventListener('click', () => selectCardSnap(activeSnapIdx + 1));
+    const latestBtn = header.querySelector('[data-action="snap-latest"]');
+    if (latestBtn) latestBtn.addEventListener('click', () => selectCardSnap(snapshots.length - 1));
+
     const copyCmdBtn = header.querySelector('[data-action="copy-cmd"]');
     if (copyCmdBtn) {
-      copyCmdBtn.addEventListener('click', () => copyText(card.content || '', copyCmdBtn));
+      copyCmdBtn.addEventListener('click', () => copyText(viewItem.content || '', copyCmdBtn));
     }
     const copyRawBtn = header.querySelector('[data-action="copy-raw"]');
     if (copyRawBtn) {
-      copyRawBtn.addEventListener('click', () => copyText(card.content || '', copyRawBtn));
+      copyRawBtn.addEventListener('click', () => copyText(viewItem.content || '', copyRawBtn));
     }
     const collapseBtn = header.querySelector('[data-action="toggle-collapse"]');
     if (collapseBtn) {
@@ -556,6 +719,34 @@ function renderCards(data, forceRender = false) {
         renderCards(state.data || { cards: [] }, true);
       });
     }
+    const saveBtn = header.querySelector('[data-action="toggle-save"]');
+    if (saveBtn) {
+      saveBtn.addEventListener('click', async () => {
+        saveBtn.disabled = true;
+        try {
+          if (activeEntryId) {
+            await fetch(`/api/history/${encodeURIComponent(activeEntryId)}/save`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ saved: !activeSaved }),
+            });
+            state.snapshotCache.delete(activeEntryId);
+          } else {
+            await fetch(`/api/cards/${encodeURIComponent(card.id)}/save`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ saved: !activeSaved }),
+            });
+          }
+          state.lastCardsSignature = '';
+          state.lastHistorySignature = '';
+          await loadState();
+          if (state.activeTab === 'history') await loadHistory(true);
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+    }
     const renameBtn = header.querySelector('[data-action="rename-session"]');
     if (renameBtn && card.sessionId) {
       renameBtn.addEventListener('click', () => promptRenameSession(card.sessionId, displayName));
@@ -564,13 +755,529 @@ function renderCards(data, forceRender = false) {
     if (delBtn) {
       delBtn.addEventListener('click', async () => {
         state.collapsedCards.delete(card.id);
+        state.selectedCardSnapshot.delete(card.id);
         await fetch(`/api/cards/${encodeURIComponent(card.id)}`, { method: 'DELETE' });
         state.lastCardsSignature = '';
+        state.lastHistorySignature = '';
         await loadState();
       });
     }
 
     els.cardsList.appendChild(el);
+  }
+}
+
+function localDateKey(iso) {
+  const d = new Date(iso || '');
+  if (Number.isNaN(d.getTime())) return 'unknown';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function formatDateHeading(dateKey) {
+  if (dateKey === 'unknown') return 'Unknown date';
+  const now = new Date();
+  const todayKey = localDateKey(now.toISOString());
+  const yest = new Date(now.getTime() - 86400000);
+  const yesterdayKey = localDateKey(yest.toISOString());
+  if (dateKey === todayKey) return `Today · ${dateKey}`;
+  if (dateKey === yesterdayKey) return `Yesterday · ${dateKey}`;
+  const d = new Date(`${dateKey}T12:00:00`);
+  if (!Number.isNaN(d.getTime())) {
+    const weekday = d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+    return `${weekday} · ${dateKey}`;
+  }
+  return dateKey;
+}
+
+function formatTimeShort(iso) {
+  const d = new Date(iso || '');
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+}
+
+function formatDateTimeShort(iso) {
+  const key = localDateKey(iso);
+  const t = formatTimeShort(iso);
+  return key === 'unknown' ? t : `${key} ${t}`;
+}
+
+function historyAgentName(entry) {
+  return entry.displayName || entry.sessionName || entry.label || entry.sessionId || 'unknown';
+}
+
+function renderHistoryStatsBar(summary) {
+  if (!els.historyStatsBar || !summary) return;
+  const maxBytes = summary.maxBytes || 0;
+  const unsavedBytes = summary.unsavedBytes !== undefined ? summary.unsavedBytes : (summary.totalBytes || 0);
+  const savedBytes = summary.savedBytes || 0;
+  const pct = maxBytes > 0 ? Math.min(100, Math.round((unsavedBytes / maxBytes) * 100)) : 0;
+  const retentionText = summary.retentionDays > 0 ? `Last ${summary.retentionDays} days` : 'No age limit';
+  const usageText = maxBytes > 0
+    ? `${formatBytes(unsavedBytes)} / ${formatBytes(maxBytes)} unsaved (${pct}%)`
+    : `${formatBytes(unsavedBytes)} unsaved`;
+  const savedMeta = savedBytes > 0 ? ` · ${formatBytes(savedBytes)} excluded from cap` : '';
+  els.historyStatsBar.innerHTML = `
+    <div class="history-stats-metrics">
+      <span><strong>${summary.totalEntries || 0}</strong> archived snapshot(s)</span>
+      <span class="pill pill-warn" title="Saved snapshots are exempt from age and size limits">★ ${summary.savedEntries || 0} saved${escapeHtml(savedMeta)}</span>
+      <span class="muted">Retention: ${escapeHtml(retentionText)}</span>
+    </div>
+    <div class="history-usage-wrap">
+      <span class="mono muted">${escapeHtml(usageText)}</span>
+      ${maxBytes > 0 ? `<div class="history-usage-track"><div class="bar-fill ${barClass(pct)}" style="width:${pct}%"></div></div>` : ''}
+    </div>
+  `;
+}
+
+function updateHistoryAgentOptions(agents) {
+  if (!els.historyAgentFilter) return;
+  const prev = state.historyAgent;
+  const opts = ['<option value="">All agents</option>'];
+  for (const a of (agents || [])) {
+    const selected = a.name === prev ? ' selected' : '';
+    opts.push(`<option value="${escapeHtml(a.name)}"${selected}>${escapeHtml(a.name)} (${a.count})</option>`);
+  }
+  els.historyAgentFilter.innerHTML = opts.join('');
+  if (prev && !(agents || []).some((a) => a.name === prev)) {
+    state.historyAgent = '';
+  }
+}
+
+function buildHistoryCardElement(baseEntry, opts = {}) {
+  const showAgentPill = opts.showAgentPill !== false;
+  const showFullDate = Boolean(opts.showFullDate);
+  const slotKey = opts.slotKey || baseEntry.seriesKey || baseEntry.entryId;
+  const snapshots = Array.isArray(baseEntry.snapshots) && baseEntry.snapshots.length > 0
+    ? baseEntry.snapshots
+    : [{ entryId: baseEntry.entryId, revision: baseEntry.revision || 1, timestamp: baseEntry.updatedAt || baseEntry.createdAt || baseEntry.recordedAt, saved: Boolean(baseEntry.saved) }];
+  const entriesById = opts.entriesById || new Map();
+
+  const selectedId = state.selectedHistorySnapshot.get(slotKey) || baseEntry.entryId;
+  let activeSnapIdx = snapshots.findIndex((s) => s.entryId === selectedId);
+  if (activeSnapIdx < 0) {
+    activeSnapIdx = snapshots.findIndex((s) => s.entryId === baseEntry.entryId);
+    if (activeSnapIdx < 0) activeSnapIdx = snapshots.length - 1;
+    state.selectedHistorySnapshot.delete(slotKey);
+  }
+  const activeSnapSummary = snapshots[activeSnapIdx] || snapshots[snapshots.length - 1];
+  const activeEntryId = activeSnapSummary.entryId;
+  const isViewingPast = snapshots.length > 1 && activeSnapIdx < snapshots.length - 1;
+  const resolvedEntry = state.snapshotCache.get(activeEntryId)
+    || entriesById.get(activeEntryId)
+    || (activeEntryId === baseEntry.entryId ? baseEntry : null);
+  const entry = resolvedEntry || baseEntry;
+  const activeSaved = Boolean(activeSnapSummary.saved);
+  const otherSavedSnap = snapshots.find((s) => s.saved && s.entryId !== activeEntryId);
+  const savedCountInSeries = snapshots.filter((s) => s.saved).length;
+
+  const collapsed = state.collapsedHistory.has(slotKey);
+  const el = document.createElement('article');
+  el.className = `card card-${entry.type}${activeSaved ? ' card-saved' : ''}${isViewingPast ? ' card-past-snapshot' : ''}${collapsed ? ' card-collapsed' : ''}`;
+  el.dataset.historyId = activeEntryId;
+
+  const typePill = entry.type === 'cmd'
+    ? '<span class="pill pill-cmd">CMD</span>'
+    : `<span class="pill pill-visual">${escapeHtml(entry.type.toUpperCase())}</span>`;
+  const targetPill = entry.target
+    ? `<span class="pill pill-target">${escapeHtml(entry.target)}</span>`
+    : '';
+  const savedJumpPill = (!activeSaved && otherSavedSnap)
+    ? `<button type="button" class="pill pill-warn pill-clickable" data-action="snap-jump-saved" title="Jump to saved snapshot in this series">★ ${savedCountInSeries} saved</button>`
+    : '';
+  const agentName = historyAgentName(entry);
+  const agentPill = showAgentPill
+    ? `<span class="pill pill-muted" title="Session ${escapeHtml(entry.sessionId || '')}${entry.workspace ? ` · ${entry.workspace}` : ''}${entry.tool ? ` · ${entry.tool}` : ''}">${escapeHtml(agentName)}</span>`
+    : '';
+  const titleHtml = entry.title ? `<span class="card-title">${escapeHtml(entry.title)}</span>` : '';
+
+  let actionButtons = '';
+  actionButtons += buildSnapshotNavHtml(snapshots, activeSnapIdx, isViewingPast);
+  if (entry.type === 'cmd') {
+    actionButtons += `<button class="btn btn-copy" data-action="copy-cmd">Copy command</button>`;
+  } else if (entry.type === 'markdown') {
+    actionButtons += `<button class="btn btn-ghost" data-action="copy-raw">Copy MD</button>`;
+  }
+  const saveLabel = activeSaved ? '★ Saved' : '☆ Save';
+  const saveTitle = activeSaved
+    ? 'This snapshot is saved (exempt from auto-pruning) — click to unsave'
+    : 'Save this snapshot permanently';
+  actionButtons += `<button class="btn btn-save${activeSaved ? ' saved' : ''}" data-action="toggle-save" title="${escapeHtml(saveTitle)}">${saveLabel}</button>`;
+  actionButtons += `<a class="btn btn-download" href="/api/history/${encodeURIComponent(activeEntryId)}/download" download title="Save file to disk">${escapeHtml(downloadLabelForItem(entry))}</a>`;
+  const ts = (resolvedEntry && (resolvedEntry.updatedAt || resolvedEntry.createdAt || resolvedEntry.recordedAt)) || activeSnapSummary.timestamp;
+  const timeLabel = showFullDate ? formatDateTimeShort(ts) : formatTimeShort(ts);
+  actionButtons += `<span class="muted small mono" title="${escapeHtml(ts || '')}">${escapeHtml(timeLabel)}</span>`;
+  const sizeVal = (resolvedEntry && resolvedEntry.sizeBytes) || activeSnapSummary.sizeBytes;
+  if (sizeVal) {
+    actionButtons += `<span class="muted small mono">${escapeHtml(formatBytes(sizeVal))}</span>`;
+  }
+  actionButtons += `<button class="btn btn-ghost btn-icon" data-action="toggle-collapse" title="${collapsed ? 'Expand' : 'Collapse'}">${collapsed ? '▸' : '▾'}</button>`;
+  actionButtons += `<button class="btn btn-danger-ghost btn-icon" data-action="delete" title="Delete this snapshot from history">×</button>`;
+
+  const header = document.createElement('div');
+  header.className = 'card-header';
+  header.innerHTML = `
+    <div class="card-title-group">${typePill}${targetPill}${savedJumpPill}${titleHtml}${agentPill}</div>
+    <div class="card-actions">${actionButtons}</div>
+  `;
+  el.appendChild(header);
+
+  if (!collapsed) {
+    if (!resolvedEntry) {
+      const loading = document.createElement('div');
+      loading.className = 'card-body muted small';
+      loading.textContent = 'Loading snapshot…';
+      el.appendChild(loading);
+      fetchSnapshotEntry(activeEntryId).then((loaded) => {
+        if (loaded) {
+          state.lastHistorySignature = '';
+          renderHistory(true);
+        }
+      });
+    } else {
+      if (entry.note) {
+        const note = document.createElement('div');
+        note.className = 'card-note';
+        note.textContent = entry.note;
+        el.appendChild(note);
+      }
+
+      const body = document.createElement('div');
+      body.className = 'card-body';
+
+      if (entry.type === 'cmd') {
+        const pre = document.createElement('pre');
+        pre.className = 'cmd-pre';
+        const code = document.createElement('code');
+        code.textContent = entry.content || '';
+        pre.appendChild(code);
+        body.appendChild(pre);
+      } else if (entry.type === 'markdown') {
+        const mdDiv = document.createElement('div');
+        mdDiv.className = 'md-body';
+        mdDiv.innerHTML = renderMarkdown(entry.content || '');
+        body.appendChild(mdDiv);
+      } else if (entry.type === 'plot' && entry.asset) {
+        const url = `/api/history/assets/${encodeURIComponent(entry.asset)}`;
+        const wrap = document.createElement('div');
+        wrap.className = 'plot-frame';
+        const img = document.createElement('img');
+        img.className = 'plot-img';
+        img.loading = 'lazy';
+        img.src = url;
+        img.alt = entry.title || entry.originalName || 'Plot';
+        const meta = document.createElement('div');
+        meta.className = 'small muted';
+        meta.innerHTML = `${escapeHtml(entry.originalName || entry.asset)} (${escapeHtml(formatBytes(entry.bytes || entry.sizeBytes))}) · <a href="${url}" target="_blank" rel="noopener noreferrer" style="color: var(--accent)">Open full size</a> · <a href="/api/history/${encodeURIComponent(activeEntryId)}/download" download style="color: var(--accent)">Download file</a>`;
+        wrap.appendChild(img);
+        wrap.appendChild(meta);
+        body.appendChild(wrap);
+      } else if (entry.type === 'html') {
+        const cachedHtml = state.loadedHistoryHtml.get(activeEntryId)
+          ?? (typeof entry.content === 'string' && !entry.contentOmitted ? entry.content : undefined);
+        if (cachedHtml !== undefined) {
+          const iframe = document.createElement('iframe');
+          iframe.className = 'html-sandbox';
+          iframe.setAttribute('sandbox', 'allow-scripts');
+          iframe.setAttribute('referrerpolicy', 'no-referrer');
+          iframe.style.height = `${entry.height || 420}px`;
+          iframe.srcdoc = buildSandboxedSrcdoc(cachedHtml);
+          body.appendChild(iframe);
+        } else {
+          const lazyBox = document.createElement('div');
+          lazyBox.className = 'html-lazy-box';
+          lazyBox.innerHTML = `
+            <span class="small muted">Sandboxed HTML widget (${escapeHtml(formatBytes(entry.contentBytes || entry.sizeBytes))}) — click to render preview or download.</span>
+            <button type="button" class="btn btn-primary" data-action="load-html">Render preview</button>
+          `;
+          body.appendChild(lazyBox);
+          const loadBtn = lazyBox.querySelector('[data-action="load-html"]');
+          if (loadBtn) {
+            loadBtn.addEventListener('click', async () => {
+              loadBtn.disabled = true;
+              loadBtn.textContent = 'Loading…';
+              const loaded = await fetchSnapshotEntry(activeEntryId, true);
+              if (loaded) {
+                state.lastHistorySignature = '';
+                renderHistory(true);
+              } else {
+                loadBtn.disabled = false;
+                loadBtn.textContent = 'Render preview';
+              }
+            });
+          }
+        }
+      }
+
+      el.appendChild(body);
+      body.querySelectorAll('.md-code-copy').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          copyText(decodeURIComponent(btn.dataset.copy || ''), btn);
+        });
+      });
+    }
+  }
+
+  const selectHistorySnap = async (targetIdx) => {
+    if (targetIdx < 0 || targetIdx >= snapshots.length) return;
+    const targetId = snapshots[targetIdx].entryId;
+    state.selectedHistorySnapshot.set(slotKey, targetId);
+    if (!entriesById.has(targetId) && !state.snapshotCache.has(targetId)) {
+      state.lastHistorySignature = '';
+      renderHistory(true);
+      await fetchSnapshotEntry(targetId);
+    }
+    state.lastHistorySignature = '';
+    renderHistory(true);
+  };
+  const prevBtn = header.querySelector('[data-action="snap-prev"]');
+  if (prevBtn) prevBtn.addEventListener('click', () => selectHistorySnap(activeSnapIdx - 1));
+  const nextBtn = header.querySelector('[data-action="snap-next"]');
+  if (nextBtn) nextBtn.addEventListener('click', () => selectHistorySnap(activeSnapIdx + 1));
+  const latestBtn = header.querySelector('[data-action="snap-latest"]');
+  if (latestBtn) latestBtn.addEventListener('click', () => selectHistorySnap(snapshots.length - 1));
+  const jumpSavedBtn = header.querySelector('[data-action="snap-jump-saved"]');
+  if (jumpSavedBtn && otherSavedSnap) {
+    const idx = snapshots.findIndex((s) => s.entryId === otherSavedSnap.entryId);
+    jumpSavedBtn.addEventListener('click', () => selectHistorySnap(idx));
+  }
+
+  const copyCmdBtn = header.querySelector('[data-action="copy-cmd"]');
+  if (copyCmdBtn) {
+    copyCmdBtn.addEventListener('click', () => copyText(entry.content || '', copyCmdBtn));
+  }
+  const copyRawBtn = header.querySelector('[data-action="copy-raw"]');
+  if (copyRawBtn) {
+    copyRawBtn.addEventListener('click', () => copyText(entry.content || '', copyRawBtn));
+  }
+  const saveBtn = header.querySelector('[data-action="toggle-save"]');
+  if (saveBtn) {
+    saveBtn.addEventListener('click', async () => {
+      saveBtn.disabled = true;
+      try {
+        await fetch(`/api/history/${encodeURIComponent(activeEntryId)}/save`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ saved: !activeSaved }),
+        });
+        state.snapshotCache.delete(activeEntryId);
+        state.lastCardsSignature = '';
+        state.lastHistorySignature = '';
+        await Promise.all([loadHistory(true), loadState(false)]);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+  }
+  const collapseBtn = header.querySelector('[data-action="toggle-collapse"]');
+  if (collapseBtn) {
+    collapseBtn.addEventListener('click', () => {
+      if (state.collapsedHistory.has(slotKey)) {
+        state.collapsedHistory.delete(slotKey);
+      } else {
+        state.collapsedHistory.add(slotKey);
+      }
+      renderHistory(true);
+    });
+  }
+  const delBtn = header.querySelector('[data-action="delete"]');
+  if (delBtn) {
+    delBtn.addEventListener('click', async () => {
+      if (activeSaved && !window.confirm('Delete this ★ Saved snapshot from history?')) return;
+      state.snapshotCache.delete(activeEntryId);
+      state.loadedHistoryHtml.delete(activeEntryId);
+      if (state.selectedHistorySnapshot.get(slotKey) === activeEntryId) {
+        state.selectedHistorySnapshot.delete(slotKey);
+      }
+      await fetch(`/api/history/${encodeURIComponent(activeEntryId)}`, { method: 'DELETE' });
+      state.lastCardsSignature = '';
+      state.lastHistorySignature = '';
+      await Promise.all([loadHistory(true), loadState(false)]);
+    });
+  }
+  return el;
+}
+
+function renderHistory(forceRender = false) {
+  if (!els.historyList || !state.history) return;
+  const { summary, agents, entries } = state.history;
+  renderHistoryStatsBar(summary);
+  updateHistoryAgentOptions(agents);
+
+  const rawList = entries || [];
+  const entriesById = new Map(rawList.map((e) => [e.entryId, e]));
+
+  // In normal views, collapse snapshots of the same card series into one card with ◀/▶ arrows.
+  // In "Saved ★" filter mode, show each saved snapshot individually (still with ◀/▶ arrows).
+  let displayItems;
+  if (state.historyFilter === 'saved') {
+    displayItems = rawList.map((e) => ({ entry: e, slotKey: e.entryId }));
+  } else {
+    const seenSeries = new Set();
+    displayItems = [];
+    for (const e of rawList) {
+      const sk = e.seriesKey || e.entryId;
+      if (seenSeries.has(sk)) continue;
+      seenSeries.add(sk);
+      displayItems.push({ entry: e, slotKey: sk });
+    }
+  }
+
+  const sig = JSON.stringify([
+    state.historyFilter,
+    state.historyGroupMode,
+    state.historyAgent,
+    state.historySearch.trim().toLowerCase(),
+    displayItems.map(({ entry: e, slotKey }) => {
+      const selId = state.selectedHistorySnapshot.get(slotKey) || e.entryId;
+      const snaps = Array.isArray(e.snapshots) ? e.snapshots : [];
+      return [
+        slotKey,
+        selId,
+        e.updatedAt || e.createdAt || '',
+        e.displayName || '',
+        snaps.map((s) => `${s.entryId}:${s.saved ? 1 : 0}`).join(','),
+        state.collapsedHistory.has(slotKey) ? 1 : 0,
+        state.loadedHistoryHtml.has(selId) ? 1 : 0,
+        state.snapshotCache.has(selId) ? 1 : 0,
+      ];
+    }),
+  ]);
+  if (!forceRender && sig === state.lastHistorySignature) {
+    return;
+  }
+  state.lastHistorySignature = sig;
+
+  if (displayItems.length === 0) {
+    els.historyList.innerHTML = `
+      <div class="empty-state">
+        <p><strong>No history items${(summary && summary.totalEntries > 0) ? ' match the current filter' : ' recorded yet'}.</strong></p>
+        <p class="small">Cards published to the scratchpad are automatically archived here as immutable snapshots (up to ${summary?.retentionDays || 30} days / ${formatBytes(summary?.maxBytes || 1024 * 1024 * 1024)} unsaved).<br />
+        Click <strong>☆ Save</strong> on any snapshot to keep it permanently, or <strong>Download</strong> to save the file to disk.</p>
+      </div>
+    `;
+    return;
+  }
+
+  els.historyList.innerHTML = '';
+
+  if (state.historyGroupMode === 'flat') {
+    const wrap = document.createElement('div');
+    wrap.className = 'cards-list';
+    for (const { entry, slotKey } of displayItems) {
+      wrap.appendChild(buildHistoryCardElement(entry, { slotKey, entriesById, showAgentPill: true, showFullDate: true }));
+    }
+    els.historyList.appendChild(wrap);
+    return;
+  }
+
+  if (state.historyGroupMode === 'agent-date') {
+    const byAgent = new Map();
+    for (const item of displayItems) {
+      const name = historyAgentName(item.entry);
+      if (!byAgent.has(name)) byAgent.set(name, []);
+      byAgent.get(name).push(item);
+    }
+    for (const [agentName, items] of byAgent.entries()) {
+      const group = document.createElement('section');
+      group.className = 'history-group';
+      const workspaces = Array.from(new Set(items.map((it) => it.entry.workspace).filter(Boolean)));
+      const tools = Array.from(new Set(items.map((it) => it.entry.tool).filter(Boolean)));
+      const metaTags = [...workspaces, ...tools].map((t) => `<span class="pill pill-muted">${escapeHtml(t)}</span>`).join('');
+      const head = document.createElement('div');
+      head.className = 'history-group-head';
+      head.innerHTML = `
+        <div class="history-group-title">${escapeHtml(agentName)} ${metaTags}</div>
+        <span class="muted small">${items.length} item(s)</span>
+      `;
+      group.appendChild(head);
+
+      const cardsWrap = document.createElement('div');
+      cardsWrap.className = 'cards-list';
+      for (const { entry, slotKey } of items) {
+        cardsWrap.appendChild(buildHistoryCardElement(entry, { slotKey, entriesById, showAgentPill: false, showFullDate: true }));
+      }
+      group.appendChild(cardsWrap);
+      els.historyList.appendChild(group);
+    }
+    return;
+  }
+
+  // Default: date-agent (Date descending -> Agent name)
+  const byDate = new Map();
+  for (const item of displayItems) {
+    const ts = item.entry.updatedAt || item.entry.createdAt || item.entry.recordedAt;
+    const dk = localDateKey(ts);
+    if (!byDate.has(dk)) byDate.set(dk, new Map());
+    const agentMap = byDate.get(dk);
+    const agentName = historyAgentName(item.entry);
+    if (!agentMap.has(agentName)) agentMap.set(agentName, []);
+    agentMap.get(agentName).push(item);
+  }
+
+  for (const [dateKey, agentMap] of byDate.entries()) {
+    const dayCount = Array.from(agentMap.values()).reduce((acc, arr) => acc + arr.length, 0);
+    const group = document.createElement('section');
+    group.className = 'history-group';
+
+    const head = document.createElement('div');
+    head.className = 'history-group-head';
+    head.innerHTML = `
+      <div class="history-group-title">${escapeHtml(formatDateHeading(dateKey))}</div>
+      <span class="muted small">${dayCount} item(s) · ${agentMap.size} agent(s)</span>
+    `;
+    group.appendChild(head);
+
+    for (const [agentName, items] of agentMap.entries()) {
+      const sub = document.createElement('div');
+      sub.className = 'history-subgroup';
+      const first = (items[0] && items[0].entry) || {};
+      const ctx = [first.workspace, first.tool].filter(Boolean).join(' · ');
+      const subHead = document.createElement('div');
+      subHead.className = 'history-subgroup-head';
+      subHead.innerHTML = `
+        <div class="history-subgroup-title">
+          <span>${escapeHtml(agentName)}</span>
+          ${ctx ? `<span class="pill pill-muted">${escapeHtml(ctx)}</span>` : ''}
+        </div>
+        <span class="small">${items.length} item(s)</span>
+      `;
+      sub.appendChild(subHead);
+
+      const cardsWrap = document.createElement('div');
+      cardsWrap.className = 'cards-list';
+      for (const { entry, slotKey } of items) {
+        cardsWrap.appendChild(buildHistoryCardElement(entry, { slotKey, entriesById, showAgentPill: false, showFullDate: false }));
+      }
+      sub.appendChild(cardsWrap);
+      group.appendChild(sub);
+    }
+
+    els.historyList.appendChild(group);
+  }
+}
+
+async function loadHistory(forceRender = false) {
+  const params = new URLSearchParams();
+  if (state.historyFilter === 'saved') {
+    params.set('saved', '1');
+  } else if (state.historyFilter && state.historyFilter !== 'all') {
+    params.set('type', state.historyFilter);
+  }
+  if (state.historyAgent) params.set('agent', state.historyAgent);
+  if (state.historySearch.trim()) params.set('q', state.historySearch.trim());
+  try {
+    const res = await fetch(`/api/history?${params.toString()}`, { cache: 'no-store' });
+    if (!res.ok) return;
+    state.history = await res.json();
+    if (els.tabHistoryCount && state.history.summary) {
+      els.tabHistoryCount.textContent = String(state.history.summary.totalEntries || 0);
+    }
+    renderHistory(forceRender);
+  } catch {
+    // ignore transient network errors
   }
 }
 
@@ -817,6 +1524,9 @@ function connectEvents() {
   });
   es.addEventListener('update', () => {
     loadState(false);
+    if (state.activeTab === 'history') {
+      loadHistory(false);
+    }
   });
   es.onerror = () => {
     els.liveIndicator.textContent = 'reconnecting';
@@ -836,8 +1546,60 @@ document.querySelectorAll('.tab').forEach((tab) => {
     document.querySelectorAll('.panel').forEach((p) => {
       p.classList.toggle('active', p.id === `panel-${state.activeTab}`);
     });
+    if (state.activeTab === 'history') {
+      loadHistory(true);
+    }
   });
 });
+
+// History filters
+document.querySelectorAll('.history-filter-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.historyFilter = btn.dataset.hfilter;
+    document.querySelectorAll('.history-filter-btn').forEach((b) => b.classList.toggle('active', b === btn));
+    loadHistory(true);
+  });
+});
+
+if (els.historyGroupMode) {
+  els.historyGroupMode.addEventListener('change', () => {
+    state.historyGroupMode = els.historyGroupMode.value;
+    renderHistory(true);
+  });
+}
+
+if (els.historyAgentFilter) {
+  els.historyAgentFilter.addEventListener('change', () => {
+    state.historyAgent = els.historyAgentFilter.value;
+    loadHistory(true);
+  });
+}
+
+if (els.historySearchInput) {
+  let historySearchTimer = null;
+  els.historySearchInput.addEventListener('input', () => {
+    state.historySearch = els.historySearchInput.value;
+    if (historySearchTimer) clearTimeout(historySearchTimer);
+    historySearchTimer = setTimeout(() => loadHistory(true), 150);
+  });
+}
+
+if (els.clearHistoryBtn) {
+  els.clearHistoryBtn.addEventListener('click', async () => {
+    const total = state.history?.summary?.totalEntries || 0;
+    const saved = state.history?.summary?.savedEntries || 0;
+    const unsaved = Math.max(0, total - saved);
+    if (unsaved === 0) return;
+    if (!window.confirm(`Clear ${unsaved} unsaved history item(s)? (${saved} ★ Saved item(s) will be kept.)`)) return;
+    await fetch('/api/history/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ includeSaved: false }),
+    });
+    state.lastHistorySignature = '';
+    await Promise.all([loadHistory(true), loadState(false)]);
+  });
+}
 
 // Scratchpad filters
 document.querySelectorAll('.filter-btn').forEach((btn) => {
@@ -870,7 +1632,10 @@ els.clearCardsBtn.addEventListener('click', async () => {
   await loadState();
 });
 
-els.refreshAllBtn.addEventListener('click', () => loadState(true));
+els.refreshAllBtn.addEventListener('click', () => {
+  loadState(true);
+  if (state.activeTab === 'history') loadHistory(true);
+});
 els.refreshRemotesBtn.addEventListener('click', () => refreshRemote());
 
 loadState(true);

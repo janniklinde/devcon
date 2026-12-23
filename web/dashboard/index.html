@@ -18,6 +18,9 @@
         <button class="tab active" data-tab="scratchpad" role="tab" aria-selected="true">
           Scratchpad <span id="tabScratchCount" class="tab-count">0</span>
         </button>
+        <button class="tab" data-tab="history" role="tab" aria-selected="false">
+          History <span id="tabHistoryCount" class="tab-count">0</span>
+        </button>
         <button class="tab" data-tab="resources" role="tab" aria-selected="false">
           Resources &amp; Remotes <span id="tabSessionCount" class="tab-count">0</span>
         </button>
@@ -73,6 +76,35 @@
         </div>
 
         <div id="cardsList" class="cards-list"></div>
+      </section>
+
+      <!-- History Panel -->
+      <section id="panel-history" class="panel">
+        <div id="historyStatsBar" class="history-stats-bar"></div>
+
+        <div class="toolbar">
+          <div class="filter-group" role="group" aria-label="History filter">
+            <button class="history-filter-btn active" data-hfilter="all">All</button>
+            <button class="history-filter-btn" data-hfilter="saved">Saved ★</button>
+            <button class="history-filter-btn" data-hfilter="plot">Plots</button>
+            <button class="history-filter-btn" data-hfilter="visual">Visuals</button>
+            <button class="history-filter-btn" data-hfilter="cmd">Commands</button>
+          </div>
+          <div class="toolbar-right">
+            <select id="historyGroupMode" class="input select" aria-label="Group history by">
+              <option value="date-agent">Order: Date → Agent</option>
+              <option value="agent-date">Order: Agent → Date</option>
+              <option value="flat">Order: Newest first</option>
+            </select>
+            <select id="historyAgentFilter" class="input select" aria-label="Filter by agent">
+              <option value="">All agents</option>
+            </select>
+            <input id="historySearchInput" class="input search" type="search" placeholder="Search history…" />
+            <button id="clearHistoryBtn" class="btn btn-danger-ghost" title="Clear unsaved history (keeps ★ Saved items)">Clear unsaved</button>
+          </div>
+        </div>
+
+        <div id="historyList" class="history-list"></div>
       </section>
 
       <!-- Resources & Remotes Panel -->

@@ -19,6 +19,8 @@ const UI_DIR = path.join(COORD_DIR, 'ui');
 const CARDS_DIR = path.join(UI_DIR, 'cards');
 const ASSETS_DIR = path.join(UI_DIR, 'assets');
 const NAMES_DIR = path.join(UI_DIR, 'names');
+const HISTORY_DIR = process.env.DEVCON_UI_HISTORY_DIR || path.join(COORD_DIR, 'history');
+const HISTORY_ENTRIES_DIR = path.join(HISTORY_DIR, 'entries');
 const SERVER_INFO_FILE = path.join(COORD_DIR, 'dashboard', 'server.json');
 
 const HEARTBEAT_TTL_MS = 45 * 1000;
@@ -27,6 +29,7 @@ const MAX_CMD_BYTES = 256 * 1024;
 const MAX_MARKDOWN_BYTES = 512 * 1024;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const MAX_ASSET_BYTES = 10 * 1024 * 1024;
+const MAX_META_BYTES = 64 * 1024;
 const MAX_TITLE_CHARS = 140;
 const MAX_NOTE_CHARS = 1000;
 const MAX_TARGET_CHARS = 64;
@@ -315,6 +318,7 @@ async function publishCard(partial) {
     bytes: partial.bytes,
     originalName: partial.originalName,
     height: partial.height,
+    meta: partial.meta,
     createdAt: existing && existing.createdAt ? existing.createdAt : now,
     updatedAt: existing ? now : undefined,
     sessionId: SELF_SESSION_ID,
@@ -341,10 +345,15 @@ function parseCommonFlags(args, extraFlags = {}) {
     target: undefined,
     note: undefined,
     file: undefined,
+    meta: undefined,
+    metaFile: undefined,
     height: undefined,
     json: false,
     force: false,
+    savedOnly: false,
     type: undefined,
+    agent: undefined,
+    search: undefined,
     limit: undefined,
     sessionOnly: false,
     positional: [],
@@ -365,6 +374,10 @@ function parseCommonFlags(args, extraFlags = {}) {
     }
     if (arg === '--session') {
       opts.sessionOnly = true;
+      continue;
+    }
+    if (extraFlags.history && arg === '--saved') {
+      opts.savedOnly = true;
       continue;
     }
     const takeValue = (flagName) => {
@@ -394,15 +407,31 @@ function parseCommonFlags(args, extraFlags = {}) {
       opts.file = (arg === '--file' || arg === '-f') ? takeValue(arg) : arg.slice('--file='.length);
       continue;
     }
+    if (arg === '--meta' || arg.startsWith('--meta=')) {
+      opts.meta = arg === '--meta' ? takeValue('--meta') : arg.slice('--meta='.length);
+      continue;
+    }
+    if (arg === '--meta-file' || arg.startsWith('--meta-file=')) {
+      opts.metaFile = arg === '--meta-file' ? takeValue('--meta-file') : arg.slice('--meta-file='.length);
+      continue;
+    }
     if (extraFlags.height && (arg === '--height' || arg.startsWith('--height='))) {
       opts.height = arg === '--height' ? takeValue('--height') : arg.slice('--height='.length);
       continue;
     }
-    if (extraFlags.list && (arg === '--type' || arg.startsWith('--type='))) {
+    if ((extraFlags.list || extraFlags.history) && (arg === '--type' || arg.startsWith('--type='))) {
       opts.type = arg === '--type' ? takeValue('--type') : arg.slice('--type='.length);
       continue;
     }
-    if (extraFlags.list && (arg === '--limit' || arg.startsWith('--limit='))) {
+    if (extraFlags.history && (arg === '--agent' || arg.startsWith('--agent='))) {
+      opts.agent = arg === '--agent' ? takeValue('--agent') : arg.slice('--agent='.length);
+      continue;
+    }
+    if (extraFlags.history && (arg === '--search' || arg === '-q' || arg.startsWith('--search='))) {
+      opts.search = (arg === '--search' || arg === '-q') ? takeValue(arg) : arg.slice('--search='.length);
+      continue;
+    }
+    if ((extraFlags.list || extraFlags.history) && (arg === '--limit' || arg.startsWith('--limit='))) {
       opts.limit = arg === '--limit' ? takeValue('--limit') : arg.slice('--limit='.length);
       continue;
     }
@@ -412,6 +441,43 @@ function parseCommonFlags(args, extraFlags = {}) {
     opts.positional.push(arg);
   }
   return opts;
+}
+
+function parseMetaFromOptions(opts) {
+  if (opts.meta !== undefined && opts.metaFile !== undefined) {
+    usageError('Use either --meta or --meta-file, not both.');
+  }
+  let raw;
+  if (opts.metaFile !== undefined) {
+    if (!fs.existsSync(opts.metaFile)) {
+      usageError(`Meta file not found: ${opts.metaFile}`);
+    }
+    const stat = fs.statSync(opts.metaFile);
+    if (!stat.isFile()) {
+      usageError(`Meta path is not a regular file: ${opts.metaFile}`);
+    }
+    if (stat.size > MAX_META_BYTES) {
+      usageError(`Metadata exceeds ${Math.round(MAX_META_BYTES / 1024)} KiB limit.`);
+    }
+    raw = fs.readFileSync(opts.metaFile, 'utf8');
+  } else if (opts.meta !== undefined) {
+    raw = opts.meta;
+  } else {
+    return undefined;
+  }
+  if (Buffer.byteLength(raw, 'utf8') > MAX_META_BYTES) {
+    usageError(`Metadata exceeds ${Math.round(MAX_META_BYTES / 1024)} KiB limit.`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    usageError(`Invalid JSON in --meta/--meta-file: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    usageError('Card metadata (--meta/--meta-file) must be a JSON object (e.g. \'{"commit":"abc123","log":"run.log"}\').');
+  }
+  return parsed;
 }
 
 function readContentFromOptions(opts, label, maxBytes) {
@@ -509,12 +575,14 @@ async function handleGetName(args) {
 async function handleCmd(args) {
   const opts = parseCommonFlags(args);
   const content = readContentFromOptions(opts, 'Command', MAX_CMD_BYTES);
+  const meta = parseMetaFromOptions(opts);
   const result = await publishCard({
     id: opts.id,
     type: 'cmd',
     title: sanitizeOptionalString(opts.title, MAX_TITLE_CHARS, 'Title'),
     target: sanitizeOptionalString(opts.target, MAX_TARGET_CHARS, 'Target') || 'host',
     note: sanitizeOptionalString(opts.note, MAX_NOTE_CHARS, 'Note'),
+    meta,
     content,
   });
   printPublished(result, opts.json);
@@ -523,12 +591,14 @@ async function handleCmd(args) {
 async function handleMarkdown(args) {
   const opts = parseCommonFlags(args);
   const content = readContentFromOptions(opts, 'Markdown', MAX_MARKDOWN_BYTES);
+  const meta = parseMetaFromOptions(opts);
   const result = await publishCard({
     id: opts.id,
     type: 'markdown',
     title: sanitizeOptionalString(opts.title, MAX_TITLE_CHARS, 'Title'),
     target: sanitizeOptionalString(opts.target, MAX_TARGET_CHARS, 'Target'),
     note: sanitizeOptionalString(opts.note, MAX_NOTE_CHARS, 'Note'),
+    meta,
     content,
   });
   printPublished(result, opts.json);
@@ -536,9 +606,10 @@ async function handleMarkdown(args) {
 
 async function handlePlot(args) {
   const opts = parseCommonFlags(args);
+  const meta = parseMetaFromOptions(opts);
   const imagePath = opts.file || opts.positional[0];
   if (!imagePath) {
-    usageError('Usage: devcon-ui plot <image-path> [--id slug] [--title "..."] [--note "..."]');
+    usageError('Usage: devcon-ui plot <image-path> [--id slug] [--title "..."] [--note "..."] [--meta JSON]');
   }
   if (!fs.existsSync(imagePath)) {
     usageError(`Image file not found: ${imagePath}`);
@@ -570,6 +641,7 @@ async function handlePlot(args) {
     title: sanitizeOptionalString(opts.title, MAX_TITLE_CHARS, 'Title') || path.basename(imagePath),
     target: sanitizeOptionalString(opts.target, MAX_TARGET_CHARS, 'Target'),
     note: sanitizeOptionalString(opts.note, MAX_NOTE_CHARS, 'Note'),
+    meta,
     asset: assetName,
     mimeType,
     bytes: stat.size,
@@ -589,12 +661,14 @@ async function handleHtml(args) {
     height = parsed;
   }
   const content = readContentFromOptions(opts, 'HTML', MAX_HTML_BYTES);
+  const meta = parseMetaFromOptions(opts);
   const result = await publishCard({
     id: opts.id,
     type: 'html',
     title: sanitizeOptionalString(opts.title, MAX_TITLE_CHARS, 'Title'),
     target: sanitizeOptionalString(opts.target, MAX_TARGET_CHARS, 'Target'),
     note: sanitizeOptionalString(opts.note, MAX_NOTE_CHARS, 'Note'),
+    meta,
     content,
     height,
   });
@@ -625,6 +699,148 @@ function handleList(args) {
     const target = card.target ? ` [${card.target}]` : '';
     const who = card.sessionName || card.sessionId;
     console.log(`${card.id}  ${card.type.padEnd(8)}  ${who}${target}  ${title}`);
+  }
+}
+
+function readAllHistorySnapshots() {
+  if (!fs.existsSync(HISTORY_ENTRIES_DIR)) return [];
+  const entries = [];
+  for (const name of fs.readdirSync(HISTORY_ENTRIES_DIR)) {
+    if (!name.endsWith('.json') || name.startsWith('.')) continue;
+    const data = safeReadJson(path.join(HISTORY_ENTRIES_DIR, name));
+    if (!data || typeof data.entryId !== 'string' || typeof data.type !== 'string') continue;
+    entries.push(data);
+  }
+  entries.sort((a, b) => (
+    String(b.updatedAt || b.createdAt || b.recordedAt || '').localeCompare(String(a.updatedAt || a.createdAt || a.recordedAt || ''))
+    || (Number(b.revision || 0) - Number(a.revision || 0))
+    || String(b.entryId).localeCompare(String(a.entryId))
+  ));
+  return entries;
+}
+
+function handleHistory(args) {
+  const opts = parseCommonFlags(args, { history: true });
+  let entries = readAllHistorySnapshots();
+  if (opts.savedOnly) {
+    entries = entries.filter((e) => Boolean(e.saved));
+  }
+  if (opts.type) {
+    entries = entries.filter((e) => e.type === opts.type);
+  }
+  if (opts.sessionOnly) {
+    entries = entries.filter((e) => e.sessionId === SELF_SESSION_ID);
+  }
+  if (opts.agent) {
+    const needle = opts.agent.trim().toLowerCase();
+    entries = entries.filter((e) => {
+      const who = String(e.displayName || e.sessionName || e.label || e.sessionId || '').toLowerCase();
+      return who.includes(needle);
+    });
+  }
+  if (opts.search) {
+    const q = opts.search.trim().toLowerCase();
+    entries = entries.filter((e) => {
+      const metaStr = e.meta !== undefined ? JSON.stringify(e.meta) : '';
+      const hay = `${e.entryId || ''} ${e.cardId || ''} ${e.title || ''} ${e.note || ''} ${e.displayName || ''} ${e.workspace || ''} ${e.tool || ''} ${metaStr}`.toLowerCase();
+      return hay.includes(q);
+    });
+  }
+  const limit = opts.limit ? Math.max(1, Number.parseInt(opts.limit, 10) || 30) : 30;
+  entries = entries.slice(0, limit);
+
+  if (opts.json) {
+    const clean = entries.map((e) => {
+      const { fingerprint, content, ...rest } = e;
+      return e.type === 'html' ? { ...rest, contentOmitted: true } : { ...rest, ...(content !== undefined ? { content } : {}) };
+    });
+    console.log(JSON.stringify(clean, null, 2));
+    return;
+  }
+  if (entries.length === 0) {
+    console.log('No matching history snapshots.');
+    return;
+  }
+  for (const e of entries) {
+    const ts = String(e.updatedAt || e.createdAt || e.recordedAt || '').slice(0, 16).replace('T', ' ');
+    const who = e.displayName || e.sessionName || e.sessionId || 'unknown';
+    const star = e.saved ? '★' : ' ';
+    const rev = e.revision ? `v${e.revision}` : 'v1';
+    const metaTag = e.meta !== undefined ? ' [meta]' : '';
+    const title = e.title || e.cardId || e.entryId;
+    console.log(`${star} ${e.entryId}  ${ts}  ${e.type.padEnd(8)}  ${rev.padEnd(3)}  ${who}  ${title}${metaTag}`);
+  }
+}
+
+function handleShow(args) {
+  const opts = parseCommonFlags(args);
+  const ref = opts.positional[0];
+  if (!ref) {
+    usageError('Usage: devcon-ui show <card-id|entry-id> [--json]');
+  }
+  validateCardId(ref);
+  const activeCard = safeReadJson(path.join(CARDS_DIR, `${ref}.json`));
+  const historyAll = readAllHistorySnapshots();
+  let histEntry = historyAll.find((e) => e.entryId === ref) || null;
+  let matchingSnapshots = [];
+  if (histEntry) {
+    matchingSnapshots = historyAll.filter((e) => (e.seriesKey && histEntry.seriesKey && e.seriesKey === histEntry.seriesKey) || e.entryId === histEntry.entryId);
+  } else {
+    matchingSnapshots = historyAll.filter((e) => e.cardId === ref);
+    histEntry = matchingSnapshots[0] || null;
+  }
+
+  if (!activeCard && !histEntry) {
+    console.error(`No active card or history snapshot found for "${ref}".`);
+    process.exit(1);
+  }
+
+  const item = histEntry || activeCard;
+  const payload = {
+    source: activeCard && histEntry ? 'active+history' : (activeCard ? 'active' : 'history'),
+    entryId: histEntry ? histEntry.entryId : undefined,
+    cardId: item.cardId || item.id,
+    seriesKey: histEntry ? histEntry.seriesKey : undefined,
+    revision: histEntry ? histEntry.revision : undefined,
+    saved: histEntry ? Boolean(histEntry.saved) : false,
+    type: item.type,
+    title: item.title,
+    note: item.note,
+    target: item.target,
+    asset: item.asset,
+    originalName: item.originalName,
+    createdAt: item.createdAt,
+    updatedAt: item.updatedAt,
+    sessionId: item.sessionId,
+    displayName: item.displayName || item.sessionName || item.label || item.sessionId,
+    tool: item.tool,
+    workspace: item.workspace,
+    meta: (activeCard && activeCard.meta !== undefined) ? activeCard.meta : item.meta,
+    snapshots: matchingSnapshots.map((s) => ({
+      entryId: s.entryId,
+      revision: s.revision || 1,
+      timestamp: s.updatedAt || s.createdAt || s.recordedAt,
+      saved: Boolean(s.saved),
+      title: s.title,
+      hasMeta: s.meta !== undefined,
+    })),
+  };
+
+  if (opts.json) {
+    console.log(JSON.stringify(payload, null, 2));
+    return;
+  }
+  console.log(`ID:      ${payload.entryId || payload.cardId} (${payload.type}${payload.revision ? `, v${payload.revision}` : ''}${payload.saved ? ', ★ saved' : ''})`);
+  if (payload.title) console.log(`Title:   ${payload.title}`);
+  console.log(`Agent:   ${payload.displayName}${payload.workspace ? ` · ${payload.workspace}` : ''}${payload.tool ? ` · ${payload.tool}` : ''}`);
+  if (payload.createdAt) console.log(`Created: ${payload.createdAt}`);
+  if (payload.updatedAt) console.log(`Updated: ${payload.updatedAt}`);
+  if (payload.originalName || payload.asset) console.log(`Asset:   ${payload.originalName || payload.asset}`);
+  if (payload.meta !== undefined) {
+    console.log('Meta:');
+    console.log(JSON.stringify(payload.meta, null, 2));
+  } else {
+    console.log('Meta:    (none)');
   }
 }
 
@@ -662,15 +878,18 @@ function printHelp() {
     '  status [--json]                                Check if devcon dashboard is running (exit 0=running, 1=stopped)',
     '  set-name "<name>" [--json]                     Set a human-readable display name for this session',
     '  get-name [--json]                              Show current resolved display name (auto-detects session title)',
-    '  cmd [command] [--id slug] [--title T] [--target H] [--note N] [--file F]',
+    '  cmd [command] [--id slug] [--title T] [--target H] [--note N] [--meta JSON|--meta-file F] [--file F]',
     '                                                 Publish/update a clean copyable command (reads stdin if piped)',
-    '  markdown [text] [--id slug] [--title T] [--note N] [--file F]',
+    '  markdown [text] [--id slug] [--title T] [--note N] [--meta JSON|--meta-file F] [--file F]',
     '                                                 Publish/update a Markdown/table card (only when dashboard runs)',
-    '  plot <image> [--id slug] [--title T] [--note N]',
+    '  plot <image> [--id slug] [--title T] [--note N] [--meta JSON|--meta-file F]',
     '                                                 Publish/update a PNG/SVG/JPG/WebP plot (only when dashboard runs)',
-    '  html [--id slug] [--title T] [--height 420] [--file F]',
+    '  html [--id slug] [--title T] [--height 420] [--meta JSON|--meta-file F] [--file F]',
     '                                                 Publish/update a sandboxed HTML widget (reads stdin or --file)',
     '  list [--type cmd|markdown|plot|html] [--session] [--limit N] [--json]',
+    '  history [--type ...] [--saved] [--agent NAME] [--search Q] [--session] [--limit N] [--json]',
+    '                                                 Inspect persistent dashboard history snapshots & agent meta (read-only)',
+    '  show <card-id|entry-id> [--json]               Inspect a card or history snapshot including agent-only --meta',
     '  delete <card-id>                               Delete a published card (clean up temporary visuals when done)',
     '  clear [--session]                              Clear published cards (all or current session)',
   ].join('\n'));
@@ -712,6 +931,13 @@ async function main() {
     case 'list':
     case 'ls':
       handleList(rest);
+      break;
+    case 'history':
+      handleHistory(rest);
+      break;
+    case 'show':
+    case 'get':
+      handleShow(rest);
       break;
     case 'delete':
     case 'rm':

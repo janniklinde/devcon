@@ -13,6 +13,30 @@ const GROUP = process.env.DEVCON_DASHBOARD_GROUP || 'default';
 const STATIC_DIR = path.join(__dirname, 'dashboard');
 const DISABLE_DOCKER = process.env.DEVCON_DASHBOARD_DISABLE_DOCKER === '1';
 
+function parseNonNegativeIntEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === null || String(raw).trim() === '') return fallback;
+  const parsed = Number.parseInt(String(raw).trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return fallback;
+  return parsed;
+}
+
+function resolveHistoryDir() {
+  if (process.env.DEVCON_DASHBOARD_HISTORY_DIR && process.env.DEVCON_DASHBOARD_HISTORY_DIR.trim()) {
+    return path.resolve(process.env.DEVCON_DASHBOARD_HISTORY_DIR.trim());
+  }
+  return path.join(os.homedir(), '.local', 'share', 'devcon', 'dashboard-history', GROUP);
+}
+
+const HISTORY_RETENTION_DAYS = parseNonNegativeIntEnv('DEVCON_DASHBOARD_HISTORY_DAYS', 30);
+const HISTORY_MAX_BYTES = (() => {
+  if (process.env.DEVCON_DASHBOARD_HISTORY_MAX_BYTES !== undefined && String(process.env.DEVCON_DASHBOARD_HISTORY_MAX_BYTES).trim() !== '') {
+    return parseNonNegativeIntEnv('DEVCON_DASHBOARD_HISTORY_MAX_BYTES', 1024 * 1024 * 1024);
+  }
+  const mb = parseNonNegativeIntEnv('DEVCON_DASHBOARD_HISTORY_MAX_MB', 1024);
+  return mb * 1024 * 1024;
+})();
+
 function resolveCoordDir() {
   if (process.env.DEVCON_COORD_DIR && process.env.DEVCON_COORD_DIR.trim()) {
     return path.resolve(process.env.DEVCON_COORD_DIR.trim());
@@ -42,6 +66,9 @@ const ASSETS_DIR = path.join(UI_DIR, 'assets');
 const NAMES_DIR = path.join(UI_DIR, 'names');
 const DASHBOARD_DIR = path.join(COORD_DIR, 'dashboard');
 const SERVER_INFO_FILE = path.join(DASHBOARD_DIR, 'server.json');
+const HISTORY_DIR = resolveHistoryDir();
+const HISTORY_ENTRIES_DIR = path.join(HISTORY_DIR, 'entries');
+const HISTORY_ASSETS_DIR = path.join(HISTORY_DIR, 'assets');
 const SSH_REGISTRY_FILE = process.env.DEVCON_SSH_REGISTRY
   ? path.resolve(process.env.DEVCON_SSH_REGISTRY)
   : path.join(os.homedir(), '.config', 'devcon', 'ssh.json');
@@ -51,6 +78,8 @@ const CONTENT_TYPES = {
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.sh': 'text/plain; charset=utf-8',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.jpg': 'image/jpeg',
@@ -64,11 +93,16 @@ let cachedMetrics = { ts: 0, host: null, containers: [] };
 let metricsInFlight = null;
 let serverInfo = null;
 let heartbeatTimer = null;
+let historyPruneTimer = null;
 let watchers = [];
 let notifyTimer = null;
 
 function ensureDirs() {
-  for (const dir of [COORD_DIR, SESSIONS_DIR, STATUS_DIR, BOARD_DIR, LOCKS_DIR, UI_DIR, CARDS_DIR, ASSETS_DIR, NAMES_DIR, DASHBOARD_DIR]) {
+  for (const dir of [
+    COORD_DIR, SESSIONS_DIR, STATUS_DIR, BOARD_DIR, LOCKS_DIR,
+    UI_DIR, CARDS_DIR, ASSETS_DIR, NAMES_DIR, DASHBOARD_DIR,
+    HISTORY_DIR, HISTORY_ENTRIES_DIR, HISTORY_ASSETS_DIR,
+  ]) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
 }
@@ -310,6 +344,7 @@ function setUserSessionName(sessionId, rawName) {
   const cleaned = normalizeDisplayName(rawName);
   if (!cleaned) {
     try { fs.rmSync(filePath, { force: true }); } catch {}
+    updateHistoryDisplayNamesForSession(sessionId, null);
     return null;
   }
   const record = {
@@ -319,6 +354,7 @@ function setUserSessionName(sessionId, rawName) {
     updatedAt: new Date().toISOString(),
   };
   atomicWriteJson(filePath, record);
+  updateHistoryDisplayNamesForSession(sessionId, cleaned);
   return record;
 }
 
@@ -422,17 +458,110 @@ function readCoordState(sessionNames) {
   };
 }
 
-function readCards(sessionNames, sessionMeta) {
+function computeSeriesKey(card) {
+  const cardId = card.cardId || card.id || '';
+  const key = `${card.sessionId || 'unknown'}\0${cardId}\0${card.createdAt || ''}`;
+  return crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+}
+
+function computeContentFingerprint(card) {
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify([
+      card.type || '',
+      card.title || '',
+      card.note || '',
+      card.target || '',
+      card.content || '',
+      card.asset || '',
+      card.originalName || '',
+      card.height || null,
+      card.meta !== undefined ? card.meta : null,
+      card.createdAt || '',
+      card.updatedAt || '',
+      card.tool || '',
+      card.workspace || '',
+    ]))
+    .digest('hex');
+}
+
+function computeSnapshotEntryId(seriesKey, contentFingerprint) {
+  return crypto.createHash('sha256').update(`${seriesKey}\0${contentFingerprint}`).digest('hex').slice(0, 16);
+}
+
+function computeHistoryEntryId(card) {
+  const seriesKey = computeSeriesKey(card);
+  return computeSnapshotEntryId(seriesKey, computeContentFingerprint(card));
+}
+
+function historyEntryTimestamp(entry) {
+  return String(entry.updatedAt || entry.createdAt || entry.recordedAt || '');
+}
+
+function compareSnapshotsAsc(a, b) {
+  const tsCmp = historyEntryTimestamp(a).localeCompare(historyEntryTimestamp(b));
+  if (tsCmp !== 0) return tsCmp;
+  const ra = Number.isInteger(a.revision) && a.revision > 0 ? a.revision : 0;
+  const rb = Number.isInteger(b.revision) && b.revision > 0 ? b.revision : 0;
+  if (ra !== rb) return ra - rb;
+  const recCmp = String(a.recordedAt || '').localeCompare(String(b.recordedAt || ''));
+  if (recCmp !== 0) return recCmp;
+  return String(a.entryId).localeCompare(String(b.entryId));
+}
+
+function buildSeriesIndex(entries) {
+  const bySeries = new Map();
+  for (const entry of entries) {
+    const sk = entry.seriesKey || computeSeriesKey(entry);
+    if (!bySeries.has(sk)) bySeries.set(sk, []);
+    bySeries.get(sk).push(entry);
+  }
+  for (const list of bySeries.values()) {
+    list.sort(compareSnapshotsAsc);
+  }
+  return bySeries;
+}
+
+function summarizeSeriesSnapshots(snapshots) {
+  return snapshots.map((s, idx) => ({
+    entryId: s.entryId,
+    revision: Number.isInteger(s.revision) && s.revision > 0 ? s.revision : idx + 1,
+    index: idx + 1,
+    timestamp: historyEntryTimestamp(s),
+    saved: Boolean(s.saved),
+    title: s.title || null,
+    sizeBytes: s.sizeBytes || 0,
+    asset: s.asset || null,
+    type: s.type,
+  }));
+}
+
+function readCards(sessionNames, sessionMeta, historyEntries) {
   if (!fs.existsSync(CARDS_DIR)) return [];
+  const entries = Array.isArray(historyEntries) ? historyEntries : [];
+  const historyById = new Map(entries.map((e) => [e.entryId, e]));
+  const seriesIndex = buildSeriesIndex(entries);
   const cards = [];
   for (const name of fs.readdirSync(CARDS_DIR)) {
     if (!name.endsWith('.json') || name.startsWith('.')) continue;
     const data = safeReadJson(path.join(CARDS_DIR, name));
     if (!data || typeof data.id !== 'string' || typeof data.type !== 'string') continue;
     const meta = (sessionMeta && sessionMeta.get(data.sessionId)) || data;
+    const seriesKey = computeSeriesKey(data);
+    const historyEntryId = computeHistoryEntryId(data);
+    const seriesSnaps = seriesIndex.get(seriesKey) || [];
+    const histEntry = historyById.get(historyEntryId) || seriesSnaps[seriesSnaps.length - 1] || null;
+    const snapshots = summarizeSeriesSnapshots(seriesSnaps);
     cards.push({
       ...data,
       displayName: resolveDisplayName(data.sessionId, { ...meta, sessionName: data.sessionName }, sessionNames || new Map()),
+      seriesKey,
+      historyEntryId: histEntry ? histEntry.entryId : historyEntryId,
+      saved: Boolean(histEntry && histEntry.saved),
+      savedAt: (histEntry && histEntry.savedAt) || null,
+      revision: (histEntry && histEntry.revision) || snapshots.length || 1,
+      snapshotCount: snapshots.length || 1,
+      snapshots,
     });
   }
   cards.sort((a, b) => {
@@ -443,8 +572,476 @@ function readCards(sessionNames, sessionMeta) {
   return cards;
 }
 
+function getFileSizeSafe(filePath) {
+  try {
+    return fs.statSync(filePath).size;
+  } catch {
+    return 0;
+  }
+}
+
+function atomicCopyFile(src, dst) {
+  const dir = path.dirname(dst);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = path.join(dir, `.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+  fs.copyFileSync(src, tmp);
+  try { fs.chmodSync(tmp, 0o600); } catch {}
+  fs.renameSync(tmp, dst);
+}
+
+function readAllHistoryEntries() {
+  if (!fs.existsSync(HISTORY_ENTRIES_DIR)) return [];
+  const entries = [];
+  for (const name of fs.readdirSync(HISTORY_ENTRIES_DIR)) {
+    if (!name.endsWith('.json') || name.startsWith('.')) continue;
+    const entryPath = path.join(HISTORY_ENTRIES_DIR, name);
+    const data = safeReadJson(entryPath);
+    if (!data || typeof data.entryId !== 'string' || typeof data.type !== 'string') continue;
+    const jsonSize = getFileSizeSafe(entryPath);
+    const assetSize = data.asset && /^[A-Za-z0-9._-]+$/.test(data.asset)
+      ? getFileSizeSafe(path.join(HISTORY_ASSETS_DIR, data.asset))
+      : 0;
+    const seriesKey = data.seriesKey || computeSeriesKey(data);
+    entries.push({
+      ...data,
+      seriesKey,
+      saved: Boolean(data.saved),
+      savedAt: data.savedAt || null,
+      sizeBytes: jsonSize + assetSize,
+    });
+  }
+  entries.sort((a, b) => (
+    historyEntryTimestamp(b).localeCompare(historyEntryTimestamp(a))
+    || (Number(b.revision || 0) - Number(a.revision || 0))
+    || String(b.entryId).localeCompare(String(a.entryId))
+  ));
+  return entries;
+}
+
+function cleanupOrphanHistoryAssets(remainingEntries) {
+  if (!fs.existsSync(HISTORY_ASSETS_DIR)) return;
+  const referenced = new Set();
+  for (const entry of remainingEntries) {
+    if (entry.asset && /^[A-Za-z0-9._-]+$/.test(entry.asset)) {
+      referenced.add(entry.asset);
+    }
+  }
+  for (const name of fs.readdirSync(HISTORY_ASSETS_DIR)) {
+    if (name.startsWith('.')) continue;
+    if (!referenced.has(name)) {
+      try { fs.rmSync(path.join(HISTORY_ASSETS_DIR, name), { force: true }); } catch {}
+    }
+  }
+}
+
+function pruneHistory() {
+  const entries = readAllHistoryEntries();
+  if (entries.length === 0) {
+    cleanupOrphanHistoryAssets([]);
+    return { removed: 0 };
+  }
+
+  const nowMs = Date.now();
+  const cutoffMs = HISTORY_RETENTION_DAYS > 0
+    ? nowMs - (HISTORY_RETENTION_DAYS * 24 * 60 * 60 * 1000)
+    : null;
+
+  const toDelete = new Set();
+  const kept = [];
+
+  // Tier 0: Age-based expiration (saved snapshots are exempt)
+  for (const entry of entries) {
+    if (!entry.saved && cutoffMs !== null) {
+      const tsMs = Date.parse(historyEntryTimestamp(entry));
+      if (Number.isFinite(tsMs) && tsMs < cutoffMs) {
+        toDelete.add(entry.entryId);
+        continue;
+      }
+    }
+    kept.push(entry);
+  }
+
+  if (HISTORY_MAX_BYTES > 0) {
+    // Saved items are excluded from the max-size budget; only unsaved snapshots count toward HISTORY_MAX_BYTES.
+    let unsavedBytes = kept.reduce((acc, e) => acc + (e.saved ? 0 : (e.sizeBytes || 0)), 0);
+    if (unsavedBytes > HISTORY_MAX_BYTES) {
+      const seriesIndex = buildSeriesIndex(kept);
+      const latestBySeries = new Map();
+      for (const [sk, list] of seriesIndex.entries()) {
+        if (list.length > 0) {
+          latestBySeries.set(sk, list[list.length - 1].entryId);
+        }
+      }
+
+      // Tier 1: Prune older superseded (non-latest) unsaved snapshots FIRST (oldest first)
+      for (let i = kept.length - 1; i >= 0 && unsavedBytes > HISTORY_MAX_BYTES; i -= 1) {
+        const candidate = kept[i];
+        if (candidate.saved || toDelete.has(candidate.entryId)) continue;
+        if (latestBySeries.get(candidate.seriesKey) === candidate.entryId) continue;
+        toDelete.add(candidate.entryId);
+        unsavedBytes -= (candidate.sizeBytes || 0);
+      }
+
+      // Tier 2: If still over budget, prune oldest remaining unsaved latest snapshots
+      for (let i = kept.length - 1; i >= 0 && unsavedBytes > HISTORY_MAX_BYTES; i -= 1) {
+        const candidate = kept[i];
+        if (candidate.saved || toDelete.has(candidate.entryId)) continue;
+        toDelete.add(candidate.entryId);
+        unsavedBytes -= (candidate.sizeBytes || 0);
+      }
+    }
+  }
+
+  if (toDelete.size > 0) {
+    for (const entryId of toDelete) {
+      try { fs.rmSync(path.join(HISTORY_ENTRIES_DIR, `${entryId}.json`), { force: true }); } catch {}
+    }
+  }
+
+  const remaining = kept.filter((e) => !toDelete.has(e.entryId));
+  cleanupOrphanHistoryAssets(remaining);
+  return { removed: toDelete.size };
+}
+
+function deduplicateHistorySnapshots() {
+  const entries = readAllHistoryEntries();
+  if (entries.length === 0) return false;
+  const seriesIndex = buildSeriesIndex(entries);
+  let changed = false;
+
+  for (const [seriesKey, list] of seriesIndex.entries()) {
+    const byFp = new Map();
+    const unique = [];
+    for (const entry of list) {
+      const fp = computeContentFingerprint(entry);
+      const prev = byFp.get(fp);
+      if (!prev) {
+        byFp.set(fp, entry);
+        unique.push({ entry, fp });
+      } else {
+        // Merge duplicate snapshot (e.g. from legacy entryId format upgrade)
+        const canonicalId = computeSnapshotEntryId(seriesKey, fp);
+        const keep = entry.entryId === canonicalId ? entry : prev;
+        const drop = keep === entry ? prev : entry;
+        const mergedSaved = Boolean(prev.saved || entry.saved);
+        const mergedSavedAt = keep.savedAt || drop.savedAt || null;
+        const mergedRecordedAt = [prev.recordedAt, entry.recordedAt].filter(Boolean).sort()[0] || keep.recordedAt;
+        const merged = {
+          ...keep,
+          seriesKey,
+          saved: mergedSaved,
+          savedAt: mergedSaved ? mergedSavedAt : null,
+          recordedAt: mergedRecordedAt,
+          fingerprint: fp,
+        };
+        delete merged.sizeBytes;
+        atomicWriteJson(path.join(HISTORY_ENTRIES_DIR, `${merged.entryId}.json`), merged);
+        try { fs.rmSync(path.join(HISTORY_ENTRIES_DIR, `${drop.entryId}.json`), { force: true }); } catch {}
+        byFp.set(fp, merged);
+        const idx = unique.findIndex((u) => u.fp === fp);
+        if (idx >= 0) unique[idx] = { entry: merged, fp };
+        changed = true;
+      }
+    }
+    // Normalize revision numbers if duplicates were removed or legacy entries lacked revision
+    unique.forEach((u, idx) => {
+      const expectedRev = idx + 1;
+      if (changed && u.entry.revision !== expectedRev) {
+        const updated = { ...u.entry, seriesKey, revision: expectedRev };
+        delete updated.sizeBytes;
+        atomicWriteJson(path.join(HISTORY_ENTRIES_DIR, `${updated.entryId}.json`), updated);
+      }
+    });
+  }
+  return changed;
+}
+
+function syncCardsToHistory(sessionNamesArg, sessionMetaArg) {
+  if (!fs.existsSync(CARDS_DIR)) return false;
+  const sessionNames = sessionNamesArg || readSessionNames();
+  const sessionMeta = sessionMetaArg || readCoordState(sessionNames).sessionMeta;
+  const existingEntries = readAllHistoryEntries();
+  const seriesIndex = buildSeriesIndex(existingEntries);
+  let changed = false;
+
+  for (const name of fs.readdirSync(CARDS_DIR)) {
+    if (!name.endsWith('.json') || name.startsWith('.')) continue;
+    const card = safeReadJson(path.join(CARDS_DIR, name));
+    if (!card || typeof card.id !== 'string' || typeof card.type !== 'string') continue;
+
+    const seriesKey = computeSeriesKey(card);
+    const contentFingerprint = computeContentFingerprint(card);
+    const entryId = computeSnapshotEntryId(seriesKey, contentFingerprint);
+    const entryPath = path.join(HISTORY_ENTRIES_DIR, `${entryId}.json`);
+    const existing = safeReadJson(entryPath);
+    const meta = (sessionMeta && sessionMeta.get(card.sessionId)) || card;
+    const displayName = resolveDisplayName(card.sessionId, { ...meta, sessionName: card.sessionName }, sessionNames);
+
+    if (card.asset && /^[A-Za-z0-9._-]+$/.test(card.asset)) {
+      const srcAsset = path.join(ASSETS_DIR, card.asset);
+      const dstAsset = path.join(HISTORY_ASSETS_DIR, card.asset);
+      if (!fs.existsSync(dstAsset) && fs.existsSync(srcAsset)) {
+        try {
+          atomicCopyFile(srcAsset, dstAsset);
+          changed = true;
+        } catch {
+          // ignore transient copy error
+        }
+      }
+    }
+
+    if (existing) {
+      // Immutable snapshot already exists; only sync displayName if session was renamed
+      if (existing.displayName !== displayName || !existing.seriesKey) {
+        existing.displayName = displayName;
+        existing.seriesKey = existing.seriesKey || seriesKey;
+        atomicWriteJson(entryPath, existing);
+        changed = true;
+      }
+      continue;
+    }
+
+    // Check if an existing snapshot in this series already has the exact same content (e.g. legacy entryId)
+    const seriesList = seriesIndex.get(seriesKey) || [];
+    const identicalLegacy = seriesList.find((e) => computeContentFingerprint(e) === contentFingerprint);
+    if (identicalLegacy) {
+      const legacyPath = path.join(HISTORY_ENTRIES_DIR, `${identicalLegacy.entryId}.json`);
+      const legacyRecord = safeReadJson(legacyPath);
+      if (legacyRecord && (legacyRecord.displayName !== displayName || !legacyRecord.seriesKey)) {
+        legacyRecord.displayName = displayName;
+        legacyRecord.seriesKey = seriesKey;
+        atomicWriteJson(legacyPath, legacyRecord);
+        changed = true;
+      }
+      continue;
+    }
+
+    // Create a brand-new immutable snapshot for this revision.
+    // If the previous most recent snapshot in this series is saved, auto-save the new snapshot as well.
+    const prevLatest = seriesList.length > 0 ? seriesList[seriesList.length - 1] : null;
+    const nextRevision = prevLatest
+      ? (Number.isInteger(prevLatest.revision) && prevLatest.revision > 0 ? prevLatest.revision : seriesList.length) + 1
+      : 1;
+    const inheritSaved = Boolean(prevLatest && prevLatest.saved);
+
+    const now = new Date().toISOString();
+    const record = {
+      entryId,
+      seriesKey,
+      revision: nextRevision,
+      cardId: card.id,
+      type: card.type,
+      title: card.title || undefined,
+      note: card.note || undefined,
+      target: card.target || undefined,
+      content: card.content !== undefined ? card.content : undefined,
+      asset: card.asset || undefined,
+      mimeType: card.mimeType || undefined,
+      bytes: card.bytes !== undefined ? card.bytes : undefined,
+      originalName: card.originalName || undefined,
+      height: card.height !== undefined ? card.height : undefined,
+      meta: card.meta !== undefined ? card.meta : undefined,
+      createdAt: card.createdAt || now,
+      updatedAt: card.updatedAt || undefined,
+      recordedAt: now,
+      sessionId: card.sessionId || 'unknown',
+      sessionName: card.sessionName || undefined,
+      displayName,
+      tool: card.tool || undefined,
+      workspace: card.workspace || undefined,
+      label: card.label || undefined,
+      group: card.group || GROUP,
+      saved: inheritSaved,
+      savedAt: inheritSaved ? now : null,
+      fingerprint: contentFingerprint,
+    };
+    for (const k of Object.keys(record)) {
+      if (record[k] === undefined) delete record[k];
+    }
+    atomicWriteJson(entryPath, record);
+    seriesList.push(record);
+    seriesIndex.set(seriesKey, seriesList);
+    changed = true;
+  }
+
+  if (changed) {
+    pruneHistory();
+  }
+  return changed;
+}
+
+function updateHistoryDisplayNamesForSession(sessionId, newName) {
+  if (!fs.existsSync(HISTORY_ENTRIES_DIR)) return;
+  const sessionNames = readSessionNames();
+  const { sessionMeta } = readCoordState(sessionNames);
+  for (const name of fs.readdirSync(HISTORY_ENTRIES_DIR)) {
+    if (!name.endsWith('.json') || name.startsWith('.')) continue;
+    const entryPath = path.join(HISTORY_ENTRIES_DIR, name);
+    const entry = safeReadJson(entryPath);
+    if (!entry || entry.sessionId !== sessionId) continue;
+    const meta = sessionMeta.get(sessionId) || entry;
+    const nextDisplayName = newName || resolveDisplayName(sessionId, { ...meta, sessionName: entry.sessionName }, sessionNames);
+    if (entry.displayName === nextDisplayName) continue;
+    entry.displayName = nextDisplayName;
+    atomicWriteJson(entryPath, entry);
+  }
+}
+
+function buildHistorySummary(entries) {
+  let savedEntries = 0;
+  let totalBytes = 0;
+  let savedBytes = 0;
+  let unsavedBytes = 0;
+  for (const e of entries) {
+    const sz = e.sizeBytes || 0;
+    totalBytes += sz;
+    if (e.saved) {
+      savedEntries += 1;
+      savedBytes += sz;
+    } else {
+      unsavedBytes += sz;
+    }
+  }
+  return {
+    totalEntries: entries.length,
+    savedEntries,
+    totalBytes,
+    savedBytes,
+    unsavedBytes,
+    maxBytes: HISTORY_MAX_BYTES,
+    retentionDays: HISTORY_RETENTION_DAYS,
+    historyDir: HISTORY_DIR,
+  };
+}
+
+function isValidHistoryEntryId(id) {
+  return typeof id === 'string' && /^[a-f0-9]{16}$/.test(id);
+}
+
+function setHistoryEntrySaved(entryId, saved) {
+  if (!isValidHistoryEntryId(entryId)) return null;
+  const entryPath = path.join(HISTORY_ENTRIES_DIR, `${entryId}.json`);
+  const entry = safeReadJson(entryPath);
+  if (!entry) return null;
+  entry.saved = Boolean(saved);
+  entry.savedAt = entry.saved ? new Date().toISOString() : null;
+  atomicWriteJson(entryPath, entry);
+  if (!entry.saved) {
+    pruneHistory();
+  }
+  return entry;
+}
+
+function deleteHistoryEntry(entryId) {
+  if (!isValidHistoryEntryId(entryId)) return false;
+  const entryPath = path.join(HISTORY_ENTRIES_DIR, `${entryId}.json`);
+  if (!fs.existsSync(entryPath)) return false;
+  try { fs.rmSync(entryPath, { force: true }); } catch {}
+  cleanupOrphanHistoryAssets(readAllHistoryEntries());
+  return true;
+}
+
+function clearHistoryEntries(includeSaved = false) {
+  const entries = readAllHistoryEntries();
+  let removed = 0;
+  for (const entry of entries) {
+    if (!includeSaved && entry.saved) continue;
+    try {
+      fs.rmSync(path.join(HISTORY_ENTRIES_DIR, `${entry.entryId}.json`), { force: true });
+      removed += 1;
+    } catch {}
+  }
+  cleanupOrphanHistoryAssets(readAllHistoryEntries());
+  return removed;
+}
+
+function sanitizeFilenameSlug(raw, fallback) {
+  const cleaned = String(raw || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 72);
+  return cleaned || fallback;
+}
+
+function buildDownloadMeta(item) {
+  const datePrefix = String(item.updatedAt || item.createdAt || item.recordedAt || new Date().toISOString()).slice(0, 10);
+  const safeDate = /^\d{4}-\d{2}-\d{2}$/.test(datePrefix) ? datePrefix : 'item';
+  const baseLabel = item.title || item.cardId || item.id || item.entryId || 'card';
+
+  if (item.type === 'plot' && item.asset) {
+    const ext = path.extname(item.asset).toLowerCase() || '.png';
+    const rawName = item.title
+      ? `${safeDate}-${sanitizeFilenameSlug(item.title, 'plot')}${ext}`
+      : (item.originalName
+        ? `${safeDate}-${sanitizeFilenameSlug(path.basename(item.originalName, path.extname(item.originalName)), 'plot')}${ext}`
+        : `${safeDate}-${sanitizeFilenameSlug(baseLabel, 'plot')}${ext}`);
+    return {
+      filename: rawName,
+      contentType: item.mimeType || CONTENT_TYPES[ext] || 'application/octet-stream',
+      isAsset: true,
+    };
+  }
+  if (item.type === 'html') {
+    return {
+      filename: `${safeDate}-${sanitizeFilenameSlug(baseLabel, 'widget')}.html`,
+      contentType: 'text/html; charset=utf-8',
+      isAsset: false,
+    };
+  }
+  if (item.type === 'markdown') {
+    return {
+      filename: `${safeDate}-${sanitizeFilenameSlug(baseLabel, 'note')}.md`,
+      contentType: 'text/markdown; charset=utf-8',
+      isAsset: false,
+    };
+  }
+  return {
+    filename: `${safeDate}-${sanitizeFilenameSlug(baseLabel, 'command')}.sh`,
+    contentType: 'text/plain; charset=utf-8',
+    isAsset: false,
+  };
+}
+
+function sendItemDownload(res, item, assetDir) {
+  const meta = buildDownloadMeta(item);
+  const commonHeaders = {
+    'Content-Type': meta.contentType,
+    'Content-Disposition': `attachment; filename="${meta.filename}"`,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  };
+  if (meta.isAsset) {
+    const safeAsset = path.basename(String(item.asset || ''));
+    if (!/^[A-Za-z0-9._-]+$/.test(safeAsset)) {
+      sendJson(res, 404, { error: 'Asset not found' });
+      return;
+    }
+    const assetPath = path.join(assetDir, safeAsset);
+    if (!fs.existsSync(assetPath)) {
+      sendJson(res, 404, { error: 'Asset file missing' });
+      return;
+    }
+    res.writeHead(200, {
+      ...commonHeaders,
+      'Content-Length': getFileSizeSafe(assetPath),
+    });
+    fs.createReadStream(assetPath).pipe(res);
+    return;
+  }
+  const content = String(item.content || '');
+  const body = content.endsWith('\n') ? content : `${content}\n`;
+  res.writeHead(200, {
+    ...commonHeaders,
+    'Content-Length': Buffer.byteLength(body, 'utf8'),
+  });
+  res.end(body);
+}
+
 function removeCardById(id) {
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(id)) return false;
+  syncCardsToHistory();
   const cardPath = path.join(CARDS_DIR, `${id}.json`);
   const card = safeReadJson(cardPath);
   if (!card) return false;
@@ -456,6 +1053,7 @@ function removeCardById(id) {
 }
 
 function clearCards(filterType) {
+  syncCardsToHistory();
   const cards = readCards();
   let removed = 0;
   for (const card of cards) {
@@ -690,6 +1288,9 @@ function scheduleUpdateBroadcast(reason) {
   if (notifyTimer) return;
   notifyTimer = setTimeout(() => {
     notifyTimer = null;
+    if (reason === 'cards' || reason === 'names') {
+      try { syncCardsToHistory(); } catch {}
+    }
     broadcastEvent('update', { reason, ts: Date.now() });
   }, 120);
 }
@@ -729,6 +1330,10 @@ function cleanupServerInfo() {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+  if (historyPruneTimer) {
+    clearInterval(historyPruneTimer);
+    historyPruneTimer = null;
+  }
   for (const w of watchers) {
     try { w.close(); } catch {}
   }
@@ -753,7 +1358,9 @@ async function handleRequest(req, res) {
     const metrics = await collectLiveMetrics(force);
     const sessionNames = readSessionNames();
     const coord = readCoordState(sessionNames);
-    const cards = readCards(sessionNames, coord.sessionMeta);
+    syncCardsToHistory(sessionNames, coord.sessionMeta);
+    const historyEntries = readAllHistoryEntries();
+    const cards = readCards(sessionNames, coord.sessionMeta, historyEntries);
     const sshProfiles = readSshProfiles();
     sendJson(res, 200, {
       server: {
@@ -767,6 +1374,7 @@ async function handleRequest(req, res) {
       locks: coord.locks,
       board: coord.board,
       cards,
+      historySummary: buildHistorySummary(historyEntries),
       sshProfiles,
     });
     return;
@@ -775,7 +1383,262 @@ async function handleRequest(req, res) {
   if (pathname === '/api/cards' && req.method === 'GET') {
     const sessionNames = readSessionNames();
     const coord = readCoordState(sessionNames);
-    sendJson(res, 200, { cards: readCards(sessionNames, coord.sessionMeta) });
+    syncCardsToHistory(sessionNames, coord.sessionMeta);
+    const historyEntries = readAllHistoryEntries();
+    sendJson(res, 200, { cards: readCards(sessionNames, coord.sessionMeta, historyEntries) });
+    return;
+  }
+
+  if (pathname.startsWith('/api/cards/') && pathname.endsWith('/download') && req.method === 'GET') {
+    const id = decodeURIComponent(pathname.slice('/api/cards/'.length, -'/download'.length));
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(id)) {
+      sendJson(res, 400, { error: 'Invalid card ID' });
+      return;
+    }
+    const card = safeReadJson(path.join(CARDS_DIR, `${id}.json`));
+    if (!card) {
+      sendJson(res, 404, { error: 'Card not found' });
+      return;
+    }
+    sendItemDownload(res, card, ASSETS_DIR);
+    return;
+  }
+
+  if (pathname.startsWith('/api/cards/') && pathname.endsWith('/save') && req.method === 'POST') {
+    if (!isSameOriginMutation(req)) {
+      sendJson(res, 403, { error: 'Forbidden cross-origin request' });
+      return;
+    }
+    const id = decodeURIComponent(pathname.slice('/api/cards/'.length, -'/save'.length));
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,80}$/.test(id)) {
+      sendJson(res, 400, { error: 'Invalid card ID' });
+      return;
+    }
+    const card = safeReadJson(path.join(CARDS_DIR, `${id}.json`));
+    if (!card) {
+      sendJson(res, 404, { error: 'Card not found' });
+      return;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); } catch { sendJson(res, 400, { error: 'Invalid JSON' }); return; }
+    syncCardsToHistory();
+    const entryId = computeHistoryEntryId(card);
+    const saved = body.saved !== undefined ? Boolean(body.saved) : true;
+    const updated = setHistoryEntrySaved(entryId, saved);
+    if (!updated) {
+      sendJson(res, 500, { error: 'Failed to save card in history' });
+      return;
+    }
+    scheduleUpdateBroadcast('history');
+    sendJson(res, 200, { ok: true, entryId, saved: updated.saved, savedAt: updated.savedAt });
+    return;
+  }
+
+  if (pathname === '/api/history' && req.method === 'GET') {
+    const sessionNames = readSessionNames();
+    const coord = readCoordState(sessionNames);
+    syncCardsToHistory(sessionNames, coord.sessionMeta);
+    const allEntries = readAllHistoryEntries();
+    const seriesIndex = buildSeriesIndex(allEntries);
+    const summary = buildHistorySummary(allEntries);
+
+    const agentMap = new Map();
+    for (const e of allEntries) {
+      const name = e.displayName || e.sessionName || e.label || e.sessionId || 'unknown';
+      agentMap.set(name, (agentMap.get(name) || 0) + 1);
+    }
+    const agents = Array.from(agentMap.entries())
+      .map(([name, count]) => ({ name, count }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+
+    const typeFilter = parsedUrl.searchParams.get('type') || '';
+    const savedOnly = parsedUrl.searchParams.get('saved') === '1' || parsedUrl.searchParams.get('saved') === 'true';
+    const agentFilter = parsedUrl.searchParams.get('agent') || '';
+    const q = (parsedUrl.searchParams.get('q') || '').trim().toLowerCase();
+    const limitParam = Number.parseInt(parsedUrl.searchParams.get('limit') || '', 10);
+
+    let filtered = allEntries.filter((e) => {
+      if (savedOnly && !e.saved) return false;
+      if (typeFilter === 'cmd' && e.type !== 'cmd') return false;
+      if (typeFilter === 'plot' && e.type !== 'plot') return false;
+      if (typeFilter === 'visual' && e.type === 'cmd') return false;
+      if (typeFilter && !['all', 'cmd', 'plot', 'visual'].includes(typeFilter) && e.type !== typeFilter) return false;
+      const agentName = e.displayName || e.sessionName || e.label || e.sessionId || 'unknown';
+      if (agentFilter && agentName !== agentFilter) return false;
+      if (q) {
+        const hay = `${e.title || ''} ${e.target || ''} ${e.note || ''} ${e.content || ''} ${e.workspace || ''} ${e.tool || ''} ${agentName} ${e.cardId || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (Number.isFinite(limitParam) && limitParam > 0) {
+      filtered = filtered.slice(0, limitParam);
+    }
+
+    const serialized = filtered.map((e) => {
+      const seriesSnaps = seriesIndex.get(e.seriesKey) || [e];
+      const snapshots = summarizeSeriesSnapshots(seriesSnaps);
+      const latestId = seriesSnaps[seriesSnaps.length - 1]?.entryId || e.entryId;
+      const meta = {
+        seriesKey: e.seriesKey,
+        revision: Number.isInteger(e.revision) && e.revision > 0 ? e.revision : (snapshots.find((s) => s.entryId === e.entryId)?.revision || 1),
+        isLatest: e.entryId === latestId,
+        snapshotCount: snapshots.length,
+        snapshots,
+      };
+      if (e.type === 'html' && typeof e.content === 'string') {
+        const { content, fingerprint, ...rest } = e;
+        return {
+          ...rest,
+          ...meta,
+          contentBytes: Buffer.byteLength(content, 'utf8'),
+          contentOmitted: true,
+        };
+      }
+      const { fingerprint, ...rest } = e;
+      return { ...rest, ...meta };
+    });
+
+    sendJson(res, 200, { summary, agents, entries: serialized });
+    return;
+  }
+
+  if (pathname === '/api/history/clear' && req.method === 'POST') {
+    if (!isSameOriginMutation(req)) {
+      sendJson(res, 403, { error: 'Forbidden cross-origin request' });
+      return;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); } catch { sendJson(res, 400, { error: 'Invalid JSON' }); return; }
+    const removed = clearHistoryEntries(Boolean(body.includeSaved));
+    scheduleUpdateBroadcast('history');
+    sendJson(res, 200, { removed });
+    return;
+  }
+
+  if (pathname.startsWith('/api/history/assets/') && req.method === 'GET') {
+    const filename = path.basename(decodeURIComponent(pathname.slice('/api/history/assets/'.length)));
+    if (!/^[A-Za-z0-9._-]+$/.test(filename)) {
+      sendJson(res, 400, { error: 'Invalid asset name' });
+      return;
+    }
+    const filePath = path.join(HISTORY_ASSETS_DIR, filename);
+    if (!fs.existsSync(filePath)) {
+      sendJson(res, 404, { error: 'Asset not found' });
+      return;
+    }
+    const ext = path.extname(filename).toLowerCase();
+    const contentType = CONTENT_TYPES[ext] || 'application/octet-stream';
+    const headers = {
+      'Content-Type': contentType,
+      'Cache-Control': 'private, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+    };
+    if (ext === '.svg') {
+      headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
+    }
+    if (parsedUrl.searchParams.get('download') === '1') {
+      headers['Content-Disposition'] = `attachment; filename="${filename}"`;
+    }
+    res.writeHead(200, headers);
+    fs.createReadStream(filePath).pipe(res);
+    return;
+  }
+
+  if (pathname.startsWith('/api/history/') && pathname.endsWith('/download') && req.method === 'GET') {
+    const entryId = decodeURIComponent(pathname.slice('/api/history/'.length, -'/download'.length));
+    if (!isValidHistoryEntryId(entryId)) {
+      sendJson(res, 400, { error: 'Invalid history entry ID' });
+      return;
+    }
+    const entry = safeReadJson(path.join(HISTORY_ENTRIES_DIR, `${entryId}.json`));
+    if (!entry) {
+      sendJson(res, 404, { error: 'History entry not found' });
+      return;
+    }
+    sendItemDownload(res, entry, HISTORY_ASSETS_DIR);
+    return;
+  }
+
+  if (pathname.startsWith('/api/history/') && pathname.endsWith('/save') && req.method === 'PUT') {
+    if (!isSameOriginMutation(req)) {
+      sendJson(res, 403, { error: 'Forbidden cross-origin request' });
+      return;
+    }
+    const entryId = decodeURIComponent(pathname.slice('/api/history/'.length, -'/save'.length));
+    if (!isValidHistoryEntryId(entryId)) {
+      sendJson(res, 400, { error: 'Invalid history entry ID' });
+      return;
+    }
+    let body = {};
+    try { body = await readJsonBody(req); } catch { sendJson(res, 400, { error: 'Invalid JSON' }); return; }
+    const saved = body.saved !== undefined ? Boolean(body.saved) : true;
+    const updated = setHistoryEntrySaved(entryId, saved);
+    if (!updated) {
+      sendJson(res, 404, { error: 'History entry not found' });
+      return;
+    }
+    scheduleUpdateBroadcast('history');
+    sendJson(res, 200, { ok: true, entryId, saved: updated.saved, savedAt: updated.savedAt });
+    return;
+  }
+
+  if (pathname.startsWith('/api/history/') && req.method === 'GET') {
+    const entryId = decodeURIComponent(pathname.slice('/api/history/'.length));
+    if (!isValidHistoryEntryId(entryId)) {
+      sendJson(res, 400, { error: 'Invalid history entry ID' });
+      return;
+    }
+    const entryPath = path.join(HISTORY_ENTRIES_DIR, `${entryId}.json`);
+    const entry = safeReadJson(entryPath);
+    if (!entry) {
+      sendJson(res, 404, { error: 'History entry not found' });
+      return;
+    }
+    const allEntries = readAllHistoryEntries();
+    const seriesKey = entry.seriesKey || computeSeriesKey(entry);
+    const seriesSnaps = buildSeriesIndex(allEntries).get(seriesKey) || [entry];
+    const snapshots = summarizeSeriesSnapshots(seriesSnaps);
+    const latestId = seriesSnaps[seriesSnaps.length - 1]?.entryId || entry.entryId;
+    const jsonSize = getFileSizeSafe(entryPath);
+    const assetSize = entry.asset && /^[A-Za-z0-9._-]+$/.test(entry.asset)
+      ? getFileSizeSafe(path.join(HISTORY_ASSETS_DIR, entry.asset))
+      : 0;
+    const { fingerprint, ...rest } = entry;
+    sendJson(res, 200, {
+      entry: {
+        ...rest,
+        seriesKey,
+        saved: Boolean(entry.saved),
+        savedAt: entry.savedAt || null,
+        sizeBytes: jsonSize + assetSize,
+        isLatest: entry.entryId === latestId,
+        snapshotCount: snapshots.length,
+        snapshots,
+      },
+    });
+    return;
+  }
+
+  if (pathname.startsWith('/api/history/') && req.method === 'DELETE') {
+    if (!isSameOriginMutation(req)) {
+      sendJson(res, 403, { error: 'Forbidden cross-origin request' });
+      return;
+    }
+    const entryId = decodeURIComponent(pathname.slice('/api/history/'.length));
+    if (!isValidHistoryEntryId(entryId)) {
+      sendJson(res, 400, { error: 'Invalid history entry ID' });
+      return;
+    }
+    const removed = deleteHistoryEntry(entryId);
+    if (!removed) {
+      sendJson(res, 404, { error: 'History entry not found' });
+      return;
+    }
+    scheduleUpdateBroadcast('history');
+    sendJson(res, 200, { ok: true, entryId });
     return;
   }
 
@@ -910,6 +1773,9 @@ async function handleRequest(req, res) {
 }
 
 ensureDirs();
+deduplicateHistorySnapshots();
+syncCardsToHistory();
+pruneHistory();
 setupWatchers();
 
 const server = http.createServer((req, res) => {
@@ -933,8 +1799,20 @@ server.listen(PORT, HOST, () => {
   }, 15000);
   heartbeatTimer.unref();
 
+  historyPruneTimer = setInterval(() => {
+    try {
+      pruneHistory();
+    } catch {
+      // ignore transient errors
+    }
+  }, 60 * 60 * 1000);
+  historyPruneTimer.unref();
+
+  const maxMbLabel = HISTORY_MAX_BYTES > 0 ? `${Math.round(HISTORY_MAX_BYTES / (1024 * 1024))} MiB` : 'unlimited';
+  const daysLabel = HISTORY_RETENTION_DAYS > 0 ? `${HISTORY_RETENTION_DAYS}d` : 'unlimited';
   console.log(`Devcon dashboard listening on ${serverInfo.url}`);
   console.log(`Coordination group: ${GROUP} (${COORD_DIR})`);
+  console.log(`History archive: ${HISTORY_DIR} (retention: ${daysLabel}, max: ${maxMbLabel})`);
   console.log('Press Ctrl+C to stop.');
 });
 

@@ -391,8 +391,8 @@ Start a lightweight, localhost-only dashboard (`http://127.0.0.1:7695`) to monit
 # Start on 127.0.0.1:7695 (default group "default")
 devcon dashboard
 
-# Custom port or coordination group
-devcon dashboard --port 7699 --group benchmarks
+# Custom port, coordination group, or history retention limits
+devcon dashboard --port 7699 --group benchmarks --history-days 30 --history-max-mb 1024
 ```
 
 What the dashboard shows:
@@ -400,6 +400,12 @@ What the dashboard shows:
 - **Scratchpad tab (live SSE updates):**
   - **Copyable command cards:** stored verbatim with target badges (`host`, `su02`, `so014`, …) and a one-click **Copy command** button (no terminal wrapping or stray spaces; copy-only, never auto-executed).
   - **Visual cards:** rendered Markdown tables/diffs, PNG/SVG/JPG/WebP plots, and interactive HTML widgets rendered inside a locked-down `<iframe sandbox="allow-scripts">` (no `allow-same-origin`, strict CSP).
+  - **Save, Snapshots & Download:** every update to an `--id` card creates an immutable snapshot in history, with `◀ / ▶` arrows right on the card to step through past versions. **☆ Save / ★ Saved** applies to the specific snapshot you are viewing (so you can save a past version independently; if the latest snapshot is saved, subsequent updates to that card auto-save as well). **Download** saves the viewed plot (`.png`/`.svg`/`.jpg`/`.webp`), HTML widget (`.html`), Markdown (`.md`), or command (`.sh`) directly to disk.
+- **History tab (persistent archive):**
+  - Automatically archives immutable snapshots of published scratchpad cards and plot assets on the host under `~/.local/share/devcon/dashboard-history/<group>/`, surviving card dismissals, clears, and host reboots.
+  - Browse grouped by **Date → Agent**, **Agent → Date**, or **Newest first**, with filters for **Saved ★**, **Plots**, **Visuals**, **Commands**, agent name, and full-text search, plus `◀ / ▶` arrows to step through a card's snapshot history.
+  - Automatic retention prunes unsaved entries older than 30 days (`--history-days` / `DEVCON_DASHBOARD_HISTORY_DAYS`) or exceeding 1 GiB (`--history-max-mb` / `DEVCON_DASHBOARD_HISTORY_MAX_MB`, default `1024`). When unsaved storage gets tight, older superseded unsaved snapshots are pruned **first** before dropping latest card snapshots; **★ Saved** snapshots are exempt from auto-pruning and excluded from the size cap.
+  - **Agent-only metadata (`--meta` / `--meta-file`):** agents can attach structured provenance JSON (e.g. git commits, log paths, parameters) to any card or plot. It is kept hidden from the human UI, preserved on every immutable snapshot, and mounted read-only at `/run/devcon/coord/history` so agents can answer follow-up questions later via `devcon-ui history` and `devcon-ui show <id>`.
 - **Resources & Remotes tab:**
   - Local host CPU load, RAM, and NVIDIA GPUs (`nvidia-smi` if present).
   - Active Devcon sessions merged with live `docker stats` (CPU %, memory, PIDs), advisory locks, and coordination board messages.
@@ -419,8 +425,12 @@ EOF
 # Publish visual cards only when `devcon-ui status` reports the dashboard is running
 # Pass --id <slug> to update a card in place instead of creating duplicates
 devcon-ui markdown --id ooc-summary --title "Benchmark summary" --file summary.md
-devcon-ui plot --id ooc-plot --title "Throughput vs RAM" ./throughput.png
+devcon-ui plot --id ooc-plot --title "Throughput vs RAM" --meta '{"commit":"abc123","log":"/workspace/runs/r1.log"}' ./throughput.png
 devcon-ui html --title "Interactive chart" --height 480 --file report.html
+
+# Inspect archived snapshots & agent-only metadata (read-only)
+devcon-ui history --type plot --search "Throughput" --json
+devcon-ui show <card-id-or-entry-id> --json
 
 # Session display name (auto-detected from conversation title when available; editable in UI)
 devcon-ui get-name
